@@ -385,6 +385,19 @@ def cli(
             "Drop --speech-model to use it automatically."
         )
 
+    # temperature and remove_audio_tags don't exist on universal-2. Refuse
+    # them when it is the only model that can run, instead of letting the
+    # API drop them silently.
+    if (temperature is not None or remove_audio_tags):
+        resolved = list(speech_models) if speech_models else (
+            ["universal-2"] if (summarize or auto_chapters) else None
+        )
+        if resolved == ["universal-2"]:
+            raise click.UsageError(
+                "--temperature and --remove-audio-tags aren't supported on universal-2"
+                + (" (used for --summarize/--auto-chapters)." if not speech_models else ".")
+            )
+
     # Validate channel-names for multichannel-only mode (no speaker diarization)
     if multichannel and not speaker_labels and not speakers_expected:
         if channel_names and len(channel_names) != 2:

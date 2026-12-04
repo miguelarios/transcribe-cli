@@ -220,12 +220,12 @@ def test_dry_run_shows_model_options(runner, tmp_path):
     audio = tmp_path / "audio.mp3"
     audio.write_bytes(b"fake")
     result = runner.invoke(cli, [
-        str(audio), "--dry-run", "--speech-model", "universal-2",
+        str(audio), "--dry-run", "--speech-model", "assemblyai-stt-3-7",
         "--temperature", "0.3", "--medical", "--remove-audio-tags",
     ])
     assert result.exit_code == 0
     cfg = json.loads(result.output)["config"]
-    assert cfg["speech_models"] == ["universal-2"]
+    assert cfg["speech_models"] == ["assemblyai-stt-3-7"]
     assert cfg["temperature"] == 0.3
     assert cfg["domain"] == "medical-v1"
     assert cfg["remove_audio_tags"] == "all"
@@ -247,3 +247,15 @@ def test_ndjson_errors_emit_json(runner, tmp_path):
         result = runner.invoke(cli, [str(audio), "--api-key", "k", "-f", "ndjson"])
     assert result.exit_code == 1
     assert json.loads(result.output) == {"error": "boom"}
+
+
+@pytest.mark.parametrize("extra", [
+    ["--speech-model", "universal-2", "--temperature", "0.2"],
+    ["--summarize", "--remove-audio-tags"],
+])
+def test_new_model_flags_refused_on_universal_2_only(runner, tmp_path, extra):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+    result = runner.invoke(cli, [str(audio), "--dry-run", *extra])
+    assert result.exit_code != 0
+    assert "universal-2" in result.output

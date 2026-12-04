@@ -434,6 +434,7 @@ source = { editable = "." }
 dependencies = [
     { name = "assemblyai" },
     { name = "click" },
+    { name = "httpx" },
 ]
 
 [package.optional-dependencies]
@@ -446,6 +447,7 @@ dev = [
 requires-dist = [
     { name = "assemblyai", specifier = ">=1.10" },
     { name = "click", specifier = ">=8.1" },
+    { name = "httpx" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "ruff", marker = "extra == 'dev'" },
 ]
