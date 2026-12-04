@@ -77,6 +77,16 @@ transcribe https://example.com/audio.mp3
 
 Run `transcribe -h` for the full list. Key options:
 
+### Model
+- `--speech-model NAME` — Speech model(s) in priority order (repeatable). Defaults to
+  `assemblyai-stt-3-7` (32 languages) with `universal-2` as fallback for everything else.
+  `--summarize` and `--auto-chapters` use `universal-2` automatically, since newer models don't support them.
+- `--temperature 0.0-1.0` — Decoding temperature (newer models only)
+- `--medical` — Medical Mode for clinical vocabulary (EN, ES, DE, FR)
+- `--remove-audio-tags` — Strip `[laughter]`, `[music]` and similar tags from the transcript
+
+The model that actually ran is reported as `metadata.speech_model_used` in JSON output.
+
 ### Speaker/Diarization
 - `--speaker-labels` — Enable speaker diarization
 - `--speakers-expected N` — Exact speaker count
@@ -98,7 +108,7 @@ Run `transcribe -h` for the full list. Key options:
 
 ### Advanced
 - `--prompt TEXT` — Context prompt for transcription
-- `--keyterms TERM` — Domain-specific terms to boost (repeatable)
+- `--keyterms TERM` — Domain-specific terms to boost (repeatable; can't be combined with `--prompt`)
 - `--multichannel` — Multichannel transcription
 - `--redact-pii` — Redact personally identifiable information
 - `--redact-policies POLICY` — PII policies to redact (repeatable; defaults to a common-PII set)

@@ -25,7 +25,8 @@ classifiers = [
 
 dependencies = [
     "click>=8.1",
-    "assemblyai>=0.64",
+    "assemblyai>=1.10",
+    "httpx",  # imported directly (doctor checks, error handling)
 ]
 
 [project.optional-dependencies]
