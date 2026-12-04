@@ -63,6 +63,41 @@ transcribe meeting.mp3 --summary
 transcribe https://example.com/audio.mp3
 ```
 
+## Several recordings at once
+
+Give several files, a folder, or a glob and `transcribe` joins them with
+[ffmpeg](https://ffmpeg.org) and sends them as one recording. Handy when one
+appointment or meeting ended up as several short phone recordings.
+
+```bash
+# Files, in natural name order (Recording 2 before Recording 10)
+transcribe "Recording 2.m4a" "Recording 10.m4a" --speaker-labels --medical
+
+# Every audio file in a folder, ordered by when each was recorded
+transcribe ~/Recordings/checkup/ --order time
+
+# Keep exactly the order you typed
+transcribe intro.m4a main.mp3 outro.wav --order given
+
+# Check the order and offsets without uploading anything
+transcribe ~/Recordings/checkup/ --dry-run
+```
+
+- `--order name` (default) sorts by file name, numbers compared as numbers.
+  `--order time` uses the recording time stored in the file (m4a/mp4/mov/mp3),
+  else the file's modified time. `--order given` keeps your order.
+- Formats can be mixed (m4a, mp3, wav, ogg, flac, video files with audio, ...).
+  Each one is converted to 16 kHz mono (stereo with `--multichannel`) before
+  joining.
+- The merged file lives in a private temporary folder and is deleted as soon as
+  the transcription finishes, fails, or is interrupted. Your originals are never
+  changed.
+- `-f json` adds `metadata.merged_from`: each file's start and end time in the
+  transcript, so you can tell which part came from which recording.
+- ffmpeg must be installed (`brew install ffmpeg`, `sudo apt install ffmpeg`,
+  `winget install ffmpeg`). `transcribe --doctor` checks for it. A single file
+  doesn't need it.
+
 ## Output Formats
 
 | Format | Flag | Description |
