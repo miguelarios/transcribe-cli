@@ -69,6 +69,8 @@ def runner():
 
 @pytest.fixture
 def recordings(tmp_path):
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        pytest.skip("ffmpeg not installed")
     """Three short phone-style recordings in mixed formats, numbered like iOS names."""
     folder = tmp_path / "visit"
     folder.mkdir()
