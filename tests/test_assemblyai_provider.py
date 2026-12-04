@@ -274,3 +274,84 @@ def test_transcribe_error_raises(mock_aai):
     provider = AssemblyAIProvider(api_key="test-key")
     with pytest.raises(RuntimeError, match="Something went wrong"):
         provider.transcribe("test.mp3")
+
+
+# -- Speech model selection --
+
+
+def test_default_speech_models_pinned():
+    from transcribe_cli.providers.assemblyai import DEFAULT_SPEECH_MODELS
+
+    cfg = AssemblyAIProvider.build_config_kwargs()
+    assert cfg["speech_models"] == DEFAULT_SPEECH_MODELS
+    assert cfg["speech_models"][0] == "assemblyai-stt-3-7"
+    assert cfg["speech_models"][-1] == "universal-2"
+
+
+def test_explicit_speech_models_pass_through():
+    cfg = AssemblyAIProvider.build_config_kwargs(speech_models=["universal-2"])
+    assert cfg["speech_models"] == ["universal-2"]
+
+
+@pytest.mark.parametrize("flag", ["summarize", "auto_chapters"])
+def test_legacy_features_route_to_universal_2(flag):
+    cfg = AssemblyAIProvider.build_config_kwargs(**{flag: True})
+    assert cfg["speech_models"] == ["universal-2"]
+
+
+def test_new_model_options():
+    cfg = AssemblyAIProvider.build_config_kwargs(
+        temperature=0.2, medical=True, remove_audio_tags=True
+    )
+    assert cfg["temperature"] == 0.2
+    assert cfg["domain"] == "medical-v1"
+    assert cfg["remove_audio_tags"] == "all"
+
+
+def test_new_model_options_omitted_by_default():
+    cfg = AssemblyAIProvider.build_config_kwargs()
+    for key in ("temperature", "domain", "remove_audio_tags"):
+        assert key not in cfg
+
+
+def test_config_accepted_by_real_sdk():
+    """The resolved kwargs must construct a real SDK TranscriptionConfig."""
+    import assemblyai as aai
+
+    cfg = AssemblyAIProvider.build_config_kwargs(
+        speaker_id_type="name", speaker_names=["Ann"], redact_pii=True,
+        min_speakers=2, max_speakers=3, temperature=0.1, medical=True,
+        remove_audio_tags=True, keyterms=["kubectl"],
+    )
+    raw = aai.TranscriptionConfig(**cfg).raw.dict(exclude_none=True)
+    assert raw["speech_models"] == ["assemblyai-stt-3-7", "universal-2"]
+    assert raw["domain"] == "medical-v1"
+
+
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_metadata_reports_model_used(mock_aai):
+    transcript = _mock_transcript()
+    transcript.speech_model_used = "assemblyai-stt-3-7"
+    transcript.language_confidence = 0.97
+    mock_aai.Transcriber.return_value.transcribe.return_value = transcript
+    result = AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
+    assert result.metadata["speech_model_used"] == "assemblyai-stt-3-7"
+    assert result.metadata["language_confidence"] == 0.97
+
+
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_sdk_exception_becomes_runtime_error(mock_aai):
+    from assemblyai.types import TranscriptError
+
+    mock_aai.Transcriber.return_value.transcribe.side_effect = TranscriptError("upload failed")
+    with pytest.raises(RuntimeError, match="AssemblyAI error: upload failed"):
+        AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
+
+
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_network_exception_becomes_runtime_error(mock_aai):
+    import httpx
+
+    mock_aai.Transcriber.return_value.transcribe.side_effect = httpx.ConnectError("dns")
+    with pytest.raises(RuntimeError, match="Network error"):
+        AssemblyAIProvider(api_key="k").transcribe("audio.mp3")

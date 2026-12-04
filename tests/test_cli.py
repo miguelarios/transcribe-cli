@@ -196,3 +196,54 @@ def test_min_without_max_errors(runner):
         ])
         assert result.exit_code != 0
         assert "both" in result.output.lower()
+
+
+def test_prompt_with_keyterms_errors(runner, tmp_path):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+    result = runner.invoke(cli, [str(audio), "--dry-run", "--prompt", "x", "--keyterms", "y"])
+    assert result.exit_code != 0
+    assert "can't be used together" in result.output
+
+
+def test_summarize_with_new_model_errors(runner, tmp_path):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+    result = runner.invoke(cli, [
+        str(audio), "--dry-run", "--summarize", "--speech-model", "assemblyai-stt-3-7",
+    ])
+    assert result.exit_code != 0
+    assert "universal-2" in result.output
+
+
+def test_dry_run_shows_model_options(runner, tmp_path):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+    result = runner.invoke(cli, [
+        str(audio), "--dry-run", "--speech-model", "universal-2",
+        "--temperature", "0.3", "--medical", "--remove-audio-tags",
+    ])
+    assert result.exit_code == 0
+    cfg = json.loads(result.output)["config"]
+    assert cfg["speech_models"] == ["universal-2"]
+    assert cfg["temperature"] == 0.3
+    assert cfg["domain"] == "medical-v1"
+    assert cfg["remove_audio_tags"] == "all"
+
+
+def test_temperature_out_of_range_errors(runner, tmp_path):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+    result = runner.invoke(cli, [str(audio), "--dry-run", "--temperature", "1.5"])
+    assert result.exit_code != 0
+
+
+def test_ndjson_errors_emit_json(runner, tmp_path):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+    provider = MagicMock()
+    provider.timed_transcribe.side_effect = RuntimeError("boom")
+    with patch("transcribe_cli.providers.get_provider", return_value=provider):
+        result = runner.invoke(cli, [str(audio), "--api-key", "k", "-f", "ndjson"])
+    assert result.exit_code == 1
+    assert json.loads(result.output) == {"error": "boom"}
