@@ -9,6 +9,16 @@ from pathlib import Path
 import click
 
 from transcribe_cli import __version__
+from transcribe_cli.merge import (
+    FFMPEG_MISSING,
+    MergeError,
+    expand_inputs,
+    find_ffmpeg,
+    has_glob,
+    merged_audio,
+    plan,
+    sources_for,
+)
 
 
 def _is_url(value: str) -> bool:
@@ -40,6 +50,13 @@ def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
         check("sdk", "pass", f"assemblyai SDK {sdk_version} installed")
     except ImportError:
         check("sdk", "fail", "assemblyai SDK not installed")
+
+    # ffmpeg (only needed to merge several recordings)
+    try:
+        find_ffmpeg()
+        check("ffmpeg", "pass", "ffmpeg found (needed only to merge several files)")
+    except MergeError:
+        check("ffmpeg", "warn", FFMPEG_MISSING)
 
     # Providers registered and available
     available = [p["name"] for p in _list() if p["available"]]
@@ -106,6 +123,29 @@ def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
     return 0 if ok else 1
 
 
+def _transcribe_merged(provider, inputs, order, options, multichannel, verbose):
+    """Merge several recordings into one temp file, transcribe it, delete it."""
+    ffmpeg, ffprobe = find_ffmpeg()
+    items = plan(inputs, order, ffprobe)
+    sources = sources_for(items)
+    if verbose:
+        click.echo(f"Merging {len(items)} files ({order} order):", err=True)
+        for s in sources:
+            click.echo(f"  {_fmt_offset(s.start)}  {s.file}", err=True)
+    with merged_audio(items, ffmpeg=ffmpeg, channels=2 if multichannel else 1) as merged:
+        if verbose:
+            click.echo("Transcribing merged audio...", err=True)
+        result = provider.timed_transcribe(merged, **options)
+    result.metadata["merged_from"] = [s.to_dict() for s in sources]
+    return result
+
+
+def _fmt_offset(seconds: float) -> str:
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
 AGENT_EPILOG = """\b
 Note for AI/LLM agents:
   Use -f json for structured output (errors also emit JSON on stdout), or
@@ -121,6 +161,8 @@ Note for AI/LLM agents:
   Exit codes: 0 success, 1 error, 130 interrupted.
   Set ASSEMBLYAI_API_KEY env var instead of passing --api-key.
   Use --list-providers -f json to discover available providers.
+  Several files, a folder or a glob are merged (ffmpeg) and transcribed as one;
+  -f json metadata.merged_from gives each file's start/end in the transcript.
 """
 
 
@@ -172,7 +214,7 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]},
                epilog=AGENT_EPILOG)
-@click.argument("audio", required=False)
+@click.argument("audio", nargs=-1)
 @click.option("--api-key", default=None, envvar="ASSEMBLYAI_API_KEY",
               help="AssemblyAI API key.  [env: ASSEMBLYAI_API_KEY]")
 @click.option("-f", "--format", "output_format",
@@ -260,6 +302,12 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 @click.option("--remove-audio-tags", is_flag=True, default=False,
               help="Strip [laughter], [music] and other bracketed tags from the transcript. "
                    "[API: remove_audio_tags=all]")
+# Several files
+@click.option("--order", type=click.Choice(["name", "time", "given"]), default="name",
+              show_default=True,
+              help="Order for several files or a folder: name (natural sort, so 2 comes "
+                   "before 10), time (recording time from the file's metadata, else "
+                   "modified time), or given (the order you typed them).")
 # Meta
 @click.option("--progress-jsonl", "progress_jsonl",
               is_flag=False, flag_value="-", default=None,
@@ -314,6 +362,7 @@ def cli(
     temperature,
     medical,
     remove_audio_tags,
+    order,
     progress_jsonl,
     dry_run,
     doctor,
@@ -325,6 +374,8 @@ def cli(
 
     \b
     AUDIO can be a local file path or a URL to an audio/video file.
+    Give several files, a folder or a glob to merge them with ffmpeg
+    and transcribe them as one recording.
 
     \b
     Examples:
@@ -333,6 +384,8 @@ def cli(
         transcribe call.m4a -f json | jq '.text'
         transcribe lecture.mp3 -f srt -o lecture.srt
         transcribe https://example.com/audio.mp3
+        transcribe part1.m4a part2.m4a part3.m4a --speaker-labels --medical
+        transcribe ~/Recordings/checkup/ --order time
     """
     # -- Doctor mode --
     if doctor:
@@ -352,7 +405,7 @@ def cli(
         return
 
     # -- Validate input --
-    if audio is None:
+    if not audio:
         # Bare invocation: show full help (with agent note) instead of an error
         ctx = click.get_current_context()
         click.echo(ctx.get_help())
@@ -408,9 +461,26 @@ def cli(
         if not channel_names:
             channel_names = ("Me", "Them")
 
-    # Validate file exists (skip for URLs)
-    if not _is_url(audio) and not Path(audio).exists():
-        raise click.UsageError(f"File not found: {audio}")
+    # Several files, a folder or a glob are merged into one recording.
+    merge = len(audio) > 1 or (not _is_url(audio[0]) and (
+        Path(audio[0]).expanduser().is_dir()
+        or (has_glob(audio[0]) and not Path(audio[0]).exists())
+    ))
+    if merge and any(_is_url(a) for a in audio):
+        raise click.UsageError(
+            "URLs can't be merged with other inputs. Download them first, "
+            "or transcribe the URL on its own."
+        )
+    if merge:
+        try:
+            audio = [str(p) for p in expand_inputs(audio)]
+        except MergeError as e:
+            raise click.UsageError(str(e))
+    else:
+        audio = audio[0]
+        # Validate file exists (skip for URLs)
+        if not _is_url(audio) and not Path(audio).exists():
+            raise click.UsageError(f"File not found: {audio}")
 
     options = {
         "language": language,
@@ -450,10 +520,26 @@ def cli(
         from transcribe_cli.providers.assemblyai import AssemblyAIProvider
 
         config = AssemblyAIProvider.build_config_kwargs(**options)
-        click.echo(json.dumps(
-            {"provider": "assemblyai", "audio": audio, "config": config},
-            indent=2, ensure_ascii=False, default=_jsonable,
-        ))
+        payload = {"provider": "assemblyai", "audio": audio, "config": config}
+        if merge:
+            # Probe when ffmpeg is installed (real durations and recording
+            # times); otherwise still show the order and warn.
+            try:
+                _, ffprobe = find_ffmpeg()
+                ffmpeg_ok = True
+            except MergeError:
+                ffprobe, ffmpeg_ok = None, False
+            try:
+                items = plan(audio, order, ffprobe)
+            except MergeError as e:
+                raise click.UsageError(str(e))
+            payload["audio"] = [str(i.path) for i in items]
+            payload["merge"] = {
+                "order": order,
+                "ffmpeg_found": ffmpeg_ok,
+                "sources": [s.to_dict() for s in sources_for(items)] if ffmpeg_ok else None,
+            }
+        click.echo(json.dumps(payload, indent=2, ensure_ascii=False, default=_jsonable))
         return
 
     # Progress events as JSONL to stderr ("-") or a file
@@ -467,6 +553,12 @@ def cli(
                     f.write(line + "\n")
 
         options["progress_callback"] = _emit_progress
+
+    if merge:
+        try:
+            find_ffmpeg()
+        except MergeError as e:
+            raise click.UsageError(str(e))
 
     # Validate API key
     if not api_key:
@@ -484,11 +576,13 @@ def cli(
 
         provider = get_provider("assemblyai", api_key=api_key)
 
-        if verbose:
-            source = Path(audio).name if not _is_url(audio) else audio
-            click.echo(f"Transcribing {source}...", err=True)
-
-        result = provider.timed_transcribe(audio, **options)
+        if merge:
+            result = _transcribe_merged(provider, audio, order, options, multichannel, verbose)
+        else:
+            if verbose:
+                source = Path(audio).name if not _is_url(audio) else audio
+                click.echo(f"Transcribing {source}...", err=True)
+            result = provider.timed_transcribe(audio, **options)
 
         if summary_mode:
             # Format the transcript content for the output file
@@ -497,7 +591,7 @@ def cli(
         else:
             _emit_result(result, output_format, output, verbose)
 
-    except (ValueError, RuntimeError) as e:
+    except (ValueError, RuntimeError) as e:  # MergeError is a RuntimeError
         if output_format in ("json", "ndjson"):
             click.echo(json.dumps({"error": str(e)}))
         else:
