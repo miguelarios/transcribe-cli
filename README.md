@@ -63,6 +63,14 @@ transcribe meeting.mp3 --summary
 transcribe https://example.com/audio.mp3
 ```
 
+### Video files
+
+If [ffmpeg](https://ffmpeg.org) is installed, only the audio track of a local
+video is uploaded, which is often 10 to 100 times smaller. The track is copied,
+not re-encoded, and the temporary copy is deleted right away. Without ffmpeg, or
+if the audio can't be copied safely, the whole file is uploaded. `-v` shows
+which was sent.
+
 ## Output Formats
 
 | Format | Flag | Description |
