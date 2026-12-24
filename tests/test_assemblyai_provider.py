@@ -21,7 +21,7 @@ def _mock_transcript(utterances=None):
 
 def _transcribe_and_capture_config(mock_aai, **kwargs):
     """Run transcribe() against a mocked SDK; return the TranscriptionConfig kwargs."""
-    mock_aai.Transcriber.return_value.transcribe.return_value = _mock_transcript(
+    mock_aai.Transcriber.return_value.submit.return_value = _mock_transcript(
         utterances=kwargs.pop("_utterances", None)
     )
     provider = AssemblyAIProvider(api_key="test-key")
@@ -110,7 +110,8 @@ def test_progress_callback_switches_to_submit_and_poll(mock_aai, mock_time):
     done.status = mock_aai.TranscriptStatus.completed
 
     mock_aai.Transcriber.return_value.submit.return_value = submitted
-    mock_aai.Transcript.get_by_id.side_effect = [processing, done]
+    mock_aai.api.get_transcript.side_effect = [processing, done]
+    mock_aai.Transcript.from_response.side_effect = lambda client, response: response
 
     events = []
     provider = AssemblyAIProvider(api_key="test-key")
@@ -138,15 +139,6 @@ def test_progress_callback_url_skips_uploading_event(mock_aai, mock_time):
 
     names = [e["event"] for e in events]
     assert names == ["submitted", "completed"]
-
-
-@patch("transcribe_cli.providers.assemblyai.aai")
-def test_no_progress_callback_uses_blocking_transcribe(mock_aai):
-    mock_aai.Transcriber.return_value.transcribe.return_value = _mock_transcript()
-    provider = AssemblyAIProvider(api_key="test-key")
-    provider.transcribe("audio.mp3")
-    mock_aai.Transcriber.return_value.transcribe.assert_called_once()
-    mock_aai.Transcriber.return_value.submit.assert_not_called()
 
 
 def _mock_utterance(channel, text="hi", start=0, end=1000):
@@ -210,7 +202,7 @@ def test_transcribe_basic(mock_aai):
     mock_transcript.get_sentences.return_value = [mock_sentence]
 
     mock_transcriber = MagicMock()
-    mock_transcriber.transcribe.return_value = mock_transcript
+    mock_transcriber.submit.return_value = mock_transcript
     mock_aai.Transcriber.return_value = mock_transcriber
     mock_aai.TranscriptStatus.error = "error"
 
@@ -250,7 +242,7 @@ def test_transcribe_with_speaker_labels(mock_aai):
     mock_transcript.sentiment_analysis = None
 
     mock_transcriber = MagicMock()
-    mock_transcriber.transcribe.return_value = mock_transcript
+    mock_transcriber.submit.return_value = mock_transcript
     mock_aai.Transcriber.return_value = mock_transcriber
     mock_aai.TranscriptStatus.error = "error"
 
@@ -268,7 +260,7 @@ def test_transcribe_error_raises(mock_aai):
     mock_transcript.error = "Something went wrong"
 
     mock_transcriber = MagicMock()
-    mock_transcriber.transcribe.return_value = mock_transcript
+    mock_transcriber.submit.return_value = mock_transcript
     mock_aai.Transcriber.return_value = mock_transcriber
 
     provider = AssemblyAIProvider(api_key="test-key")

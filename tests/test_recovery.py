@@ -1,0 +1,326 @@
+"""Tests for recovering results: --from-id, retries, and failure reporting.
+
+These run the real CLI, provider and SDK against a fake HTTP transport.
+"""
+
+import json
+import shlex
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from unittest.mock import patch
+
+import httpx
+import pytest
+from click.testing import CliRunner
+
+from transcribe_cli.cli import cli
+from transcribe_cli.providers.assemblyai import MAX_RETRY_AFTER, RETRY_DELAYS
+
+KEY = "secret-key-123"
+JOB = "job-1"
+
+
+class FakeAPI:
+    """Minimal AssemblyAI. Queue failures in .fail[kind]: exceptions or responses."""
+
+    def __init__(self):
+        self.calls = []
+        self.fail = {"upload": [], "submit": [], "poll": [], "sentences": []}
+        self.pending_polls = 0
+        self.job = {}
+        self.final = {"status": "completed"}
+
+    def count(self, kind):
+        return self.calls.count(kind)
+
+    def __call__(self, request):
+        path = request.url.path
+        if request.method == "POST":
+            kind = "upload" if path.endswith("/upload") else "submit"
+            body = request.read()
+        else:
+            kind = "sentences" if path.endswith("/sentences") else "poll"
+        self.calls.append(kind)
+        if self.fail[kind]:
+            failure = self.fail[kind].pop(0)
+            if isinstance(failure, BaseException):
+                if isinstance(failure, httpx.HTTPError):
+                    failure.request = request
+                raise failure
+            return failure
+        return httpx.Response(200, json=getattr(self, kind)(body if kind == "submit" else None))
+
+    def upload(self, _):
+        return {"upload_url": "https://cdn.example/x"}
+
+    def submit(self, body):
+        self.job = json.loads(body)
+        return {**self.job, "id": JOB, "status": "queued"}
+
+    def poll(self, _):
+        if self.pending_polls:
+            self.pending_polls -= 1
+            return {**self.job, "id": JOB, "status": "processing"}
+        utterances = [
+            {"text": t, "start": i * 1000, "end": i * 1000 + 900, "confidence": 0.9,
+             "speaker": "AB"[i], "channel": str(i + 1), "words": []}
+            for i, t in enumerate(["Hi.", "Hey."])
+        ]
+        labelled = self.job.get("speaker_labels") or self.job.get("multichannel")
+        return {
+            **self.job, "id": JOB, "text": "Hi. Hey.", "audio_duration": 2,
+            "language_code": "en_us", "utterances": utterances if labelled else None,
+            "summary": "A greeting." if self.job.get("summarization") else None,
+            "entities": [{"text": "Hi", "entity_type": "person_name", "start": 0, "end": 9}]
+            if self.job.get("entity_detection") else None,
+            **self.final,
+        }
+
+    def sentences(self, _):
+        return {"id": JOB, "confidence": 0.9, "audio_duration": 2, "sentences": [
+            {"text": "Hi. Hey.", "start": 0, "end": 1900, "confidence": 0.9, "words": []}
+        ]}
+
+
+@pytest.fixture
+def api():
+    fake = FakeAPI()
+    with patch.object(httpx.HTTPTransport, "handle_request", lambda _, req: fake(req)):
+        yield fake
+
+
+@pytest.fixture
+def sleeps():
+    with patch("transcribe_cli.providers.assemblyai.time.sleep") as sleep:
+        yield lambda: [c.args[0] for c in sleep.call_args_list]
+
+
+@pytest.fixture
+def run(api, sleeps, tmp_path):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+
+    def _run(*args, new=True):
+        args = [str(audio), *args] if new else args
+        return CliRunner().invoke(cli, args, env={"ASSEMBLYAI_API_KEY": KEY})
+
+    return _run
+
+
+def _without_timing(output, fmt):
+    if fmt != "json":
+        return output
+    data = json.loads(output)
+    del data["elapsed_seconds"]
+    return data
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson", "srt", "vtt"])
+@pytest.mark.parametrize("flags", [
+    [],
+    ["--speaker-labels"],
+    ["--multichannel"],
+    ["--multichannel", "--speaker-labels"],
+    ["--multichannel", "--channel-names", "Ann", "--channel-names", "Bo"],
+    ["--entities", "--summarize"],
+])
+def test_from_id_matches_original_run(run, api, fmt, flags):
+    original = run(*flags, "-f", fmt)
+    assert original.exit_code == 0
+    names = flags[1:] if "--channel-names" in flags else []
+    fetched = run("--from-id", JOB, "-f", fmt, *names, new=False)
+    assert fetched.exit_code == 0
+    assert _without_timing(fetched.stdout, fmt) == _without_timing(original.stdout, fmt)
+    assert api.count("upload") == api.count("submit") == 1
+
+
+def test_from_id_waits_for_running_job(run, api):
+    api.job = {"audio_url": "x"}
+    api.pending_polls = 3
+    result = run("--from-id", JOB, new=False)
+    assert result.exit_code == 0
+    assert "Hi. Hey." in result.stdout
+    assert api.calls == ["poll"] * 4 + ["sentences"]
+
+
+@pytest.mark.parametrize("bad", ["", "../x", "a/b", "a?b", "a#b", "a%2fb", "a b", "a\n", "-x"])
+def test_from_id_rejects_ids_that_alter_the_path(run, api, bad):
+    result = run("--from-id", bad, new=False)
+    assert result.exit_code == 1
+    assert "Invalid transcript id" in result.stderr
+    assert api.calls == []
+
+
+def test_from_id_unknown_id_is_a_clean_error(run, api):
+    api.fail["poll"] = [httpx.Response(404, json={"error": "Transcript not found"})]
+    result = run("--from-id", "nope", "-f", "json", new=False)
+    assert result.exit_code == 1
+    error = json.loads(result.stdout)
+    assert "Transcript not found" in error["error"]
+    assert "resume" not in error
+    assert api.count("poll") == 1
+
+
+@pytest.mark.parametrize("args, message", [
+    (["x.mp3"], "not both"),
+    (["--speaker-labels"], "--speaker-labels"),
+    (["--dry-run"], "--dry-run"),
+])
+def test_from_id_rejects_conflicting_arguments(run, api, args, message):
+    result = run("--from-id", JOB, *args, new=False)
+    assert result.exit_code == 2
+    assert message in result.stderr
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("kind", ["poll", "sentences"])
+@pytest.mark.parametrize("failure", [
+    httpx.RemoteProtocolError("dropped"), httpx.ConnectError("dns"), httpx.ReadTimeout("slow"),
+    httpx.Response(429, json={"error": "x"}), httpx.Response(503, json={"error": "x"}),
+])
+def test_safe_gets_are_retried(run, api, sleeps, kind, failure):
+    api.fail[kind] = [failure]
+    result = run()
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    assert api.count("submit") == 1
+    assert api.count(kind) == 2
+    assert sleeps() == [RETRY_DELAYS[0]]
+
+
+def test_retry_budget_restarts_after_a_success(run, api, sleeps):
+    drops = [httpx.ReadError("x")] * len(RETRY_DELAYS)
+    api.fail["poll"] = [*drops, httpx.Response(200, json=dict(
+        id=JOB, status="processing", audio_url="x")), *drops]
+    assert run().exit_code == 0
+    assert sleeps() == [*RETRY_DELAYS, 3.0, *RETRY_DELAYS]
+
+
+@pytest.mark.parametrize("header, expected", [
+    (lambda: "7", 7),
+    (lambda: "0", RETRY_DELAYS[0]),
+    (lambda: "soon", RETRY_DELAYS[0]),
+    (lambda: format_datetime(datetime.now(timezone.utc) + timedelta(seconds=30)), 29),
+])
+def test_retry_after_is_honoured(run, api, sleeps, header, expected):
+    api.fail["poll"] = [httpx.Response(429, headers={"retry-after": header()}, json={})]
+    assert run().exit_code == 0
+    assert sleeps()[0] == pytest.approx(expected, abs=1.1 if expected == 29 else 0)
+
+
+def test_long_retry_after_gives_up_instead_of_retrying_early(run, api, sleeps):
+    api.fail["poll"] = [
+        httpx.Response(429, headers={"retry-after": str(MAX_RETRY_AFTER + 1)}, json={})
+    ]
+    result = run()
+    assert result.exit_code == 1
+    assert sleeps() == []
+    assert f"--from-id {JOB}" in result.stderr
+
+
+@pytest.mark.parametrize("failure", [
+    httpx.RemoteProtocolError("dropped"), httpx.ReadTimeout("slow"),
+    httpx.Response(503, json={"error": "busy"}), httpx.Response(429, json={"error": "busy"}),
+])
+@pytest.mark.parametrize("kind", ["upload", "submit"])
+def test_posts_are_never_retried(run, api, sleeps, kind, failure):
+    api.fail[kind] = [failure]
+    result = run()
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert api.count(kind) == 1
+    assert api.count("poll") == 0
+    assert sleeps() == []
+    lost_answer = kind == "submit" and isinstance(failure, Exception)
+    assert ("may have been accepted" in result.stderr) == lost_answer
+
+
+def test_exhausted_retries_report_id_and_resume_command(run, api, sleeps, tmp_path):
+    out = str(tmp_path / "my notes.json")
+    api.fail["poll"] = [httpx.ReadError("dropped")] * (len(RETRY_DELAYS) + 1)
+    result = run("--multichannel", "--channel-names", "Dr O'Neil", "--channel-names", "Me",
+                 "-f", "json", "-o", out)
+    assert result.exit_code == 1
+    assert sleeps() == list(RETRY_DELAYS)
+    error = json.loads(result.stdout)
+    assert error["transcript_id"] == JOB
+    assert error["resume"] in result.stderr
+    assert KEY not in result.output
+
+    resumed = run(*shlex.split(error["resume"])[1:], new=False)
+    assert resumed.exit_code == 0
+    with open(out) as f:
+        assert [s["speaker"] for s in json.load(f)["segments"]] == ["Dr O'Neil", "Me"]
+    assert api.count("submit") == 1
+
+
+def test_interrupt_after_submission_reports_id(run, api):
+    api.fail["poll"] = [KeyboardInterrupt()]
+    result = run("-f", "json")
+    assert result.exit_code == 130
+    assert json.loads(result.stdout) == {
+        "error": "Interrupted.", "transcript_id": JOB,
+        "resume": f"transcribe --from-id {JOB} -f json",
+    }
+
+
+def test_interrupt_before_submission_has_no_id(run, api):
+    api.fail["upload"] = [KeyboardInterrupt()]
+    result = run()
+    assert result.exit_code == 130
+    assert result.stderr == "\nInterrupted.\n"
+
+
+def test_failed_job_does_not_suggest_resuming(run, api):
+    api.final = {"status": "error", "error": "no speech found"}
+    result = run()
+    assert result.exit_code == 1
+    assert "no speech found" in result.stderr
+    assert "--from-id" not in result.stderr
+
+
+def test_write_failure_after_submission_reports_id(run, tmp_path):
+    with patch("transcribe_cli.cli.Path.write_text", side_effect=OSError(28, "No space left")):
+        result = run("-o", str(tmp_path / "out.txt"))
+    assert result.exit_code == 1
+    assert "No space left" in result.stderr
+    assert f"--from-id {JOB}" in result.stderr
+
+
+def test_unexpected_error_after_submission_keeps_id_and_traceback(run):
+    with patch("transcribe_cli.cli._emit_result", side_effect=TypeError("bug")):
+        result = run()
+    assert isinstance(result.exception, TypeError)
+    assert f"--from-id {JOB}" in result.stderr
+
+
+@pytest.mark.parametrize("option", ["-o", "--progress-jsonl"])
+def test_unwritable_path_fails_before_the_job(run, api, tmp_path, option):
+    for bad in (tmp_path, tmp_path / "missing" / "x", tmp_path / "audio.mp3" / "x",
+                tmp_path / ("n" * 300)):
+        result = run(option, str(bad))
+        assert result.exit_code == 2
+        assert "Cannot write" in result.stderr
+    assert api.calls == []
+
+
+def test_failed_run_leaves_output_path_untouched(run, api, tmp_path):
+    existing, missing = tmp_path / "old.txt", tmp_path / "new.txt"
+    existing.write_text("keep me")
+    for path in (existing, missing):
+        api.fail["upload"] = [httpx.ReadError("x")]
+        assert run("-o", str(path)).exit_code == 1
+    assert existing.read_text() == "keep me"
+    assert not missing.exists()
+
+
+def test_api_key_is_never_printed(run, api):
+    api.fail["upload"] = [httpx.LocalProtocolError(f"Illegal header value b'{KEY}\\n'")]
+    result = run("--api-key", KEY + "\n")
+    assert result.exit_code == 1
+    assert KEY not in result.output
+
+    api.fail["poll"] = [httpx.Response(401, json={"error": f"bad key {KEY}"})]
+    result = run("--api-key", KEY)
+    assert KEY not in result.output
+    assert "add your --api-key" in result.stderr

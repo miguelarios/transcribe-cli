@@ -9,6 +9,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Names for channels 1 and 2 of a multichannel recording without diarization
+DEFAULT_CHANNEL_NAMES = ("Me", "Them")
+
 
 @dataclass
 class Segment:
@@ -185,6 +188,10 @@ class TranscriptionProvider(ABC):
 
     name: str = "base"
 
+    # Set once the provider has accepted a job, so callers can report how to
+    # recover it if anything fails later.
+    job_id: str | None = None
+
     @abstractmethod
     def transcribe(
         self,
@@ -196,6 +203,10 @@ class TranscriptionProvider(ABC):
     ) -> TranscriptionResult:
         """Transcribe an audio file and return a standardized result."""
         ...
+
+    def fetch(self, job_id: str, **kwargs) -> TranscriptionResult:
+        """Return the result of an existing job, waiting if it is still running."""
+        raise RuntimeError(f"Provider '{self.name}' cannot fetch existing transcripts")
 
     @classmethod
     def is_available(cls) -> bool:
@@ -216,10 +227,17 @@ class TranscriptionProvider(ABC):
         **kwargs,
     ) -> TranscriptionResult:
         """Wrapper that adds timing info to the result."""
-        start = time.monotonic()
-        result = self.transcribe(
-            audio_path, language=language, timestamps=timestamps, **kwargs
+        return self._timed(
+            self.transcribe, audio_path, language=language, timestamps=timestamps, **kwargs
         )
+
+    def timed_fetch(self, job_id: str, **kwargs) -> TranscriptionResult:
+        """fetch() with timing info added to the result."""
+        return self._timed(self.fetch, job_id, **kwargs)
+
+    def _timed(self, func, *args, **kwargs) -> TranscriptionResult:
+        start = time.monotonic()
+        result = func(*args, **kwargs)
         result.elapsed_seconds = time.monotonic() - start
         result.provider = self.name
         return result

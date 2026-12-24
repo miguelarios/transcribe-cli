@@ -63,6 +63,21 @@ transcribe meeting.mp3 --summary
 transcribe https://example.com/audio.mp3
 ```
 
+## Recover a Result or Get Another Format
+
+AssemblyAI keeps finished transcripts, so a result can be fetched again by id
+without uploading, waiting or paying again:
+
+```bash
+transcribe --from-id <transcript id> -f srt -o lecture.srt
+```
+
+If a run fails or is interrupted after the upload, the id and the exact command
+to resume are printed on stderr (and as `transcript_id` and `resume` in the
+`-f json` error). `--from-id` waits if the job is still running, and restores
+the original speaker labels, channels and analyses. The id of a successful run
+is `metadata.id` in the JSON output.
+
 ## Output Formats
 
 | Format | Flag | Description |
@@ -106,6 +121,7 @@ Run `transcribe -h` for the full list. Key options:
 - `--disfluencies` — Include filler words (um, uh)
 
 ### Output
+- `--from-id ID` — Fetch an existing transcript instead of submitting audio
 - `-f, --format [text|json|ndjson|srt|vtt]` — Output format
 - `-o, --output PATH` — Write to file instead of stdout
 - `--summary` — Output metadata summary, save full transcript to temp file

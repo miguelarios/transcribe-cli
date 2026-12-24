@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -117,11 +119,73 @@ Note for AI/LLM agents:
   as JSON without an API key, network, or credits.
   Use --doctor [-f json] [--offline] to diagnose setup (API key, SDK, network).
   Use --progress-jsonl [path] for JSONL progress events (long jobs are not hung).
+  If a run fails after the upload, do not start over: stderr (and the -f json
+  error, as transcript_id and resume) gives a --from-id command that fetches the
+  result without a new job. Also use --from-id <id> -f <fmt> for another format.
   Transcript goes to stdout; progress/timing (-v) goes to stderr.
   Exit codes: 0 success, 1 error, 130 interrupted.
   Set ASSEMBLYAI_API_KEY env var instead of passing --api-key.
   Use --list-providers -f json to discover available providers.
 """
+
+
+# Options that make sense with --from-id. The rest only affect a new job.
+FROM_ID_OPTIONS = {
+    "from_id", "api_key", "output_format", "output", "summary_mode",
+    "channel_names", "progress_jsonl", "verbose",
+}
+
+
+def _check_from_id_usage(ctx: click.Context):
+    """Reject arguments that --from-id would otherwise silently ignore."""
+    if ctx.params["audio"]:
+        raise click.UsageError("Give either AUDIO or --from-id, not both.")
+    extra = [
+        p.opts[-1] for p in ctx.command.params
+        if p.name not in FROM_ID_OPTIONS
+        and ctx.get_parameter_source(p.name) is click.core.ParameterSource.COMMANDLINE
+    ]
+    if extra:
+        raise click.UsageError(
+            f"Cannot use {', '.join(extra)} with --from-id: "
+            "it only applies when a new job is submitted."
+        )
+
+
+def _check_writable(path: str, option: str):
+    """Fail before a paid job if path can't be written, without touching it."""
+    target = Path(path)
+    problem = None
+    try:
+        target.stat()
+        if target.is_dir():
+            problem = "it is a directory"
+        elif not os.access(target, os.W_OK):
+            problem = "permission denied"
+    except FileNotFoundError:
+        parent = Path(os.path.realpath(target)).parent
+        if not parent.is_dir():
+            problem = f"no such directory: {parent}"
+        elif not os.access(parent, os.W_OK | os.X_OK):
+            problem = f"directory is not writable: {parent}"
+    except OSError as e:
+        problem = e.strerror
+    if problem:
+        raise click.UsageError(f"Cannot write {option} {path}: {problem}")
+
+
+def _resume_command(job_id, fmt, output, summary_mode, channel_names) -> str:
+    """The command that fetches job_id with this run's output options."""
+    cmd = ["transcribe", "--from-id", job_id]
+    if fmt != "text":
+        cmd += ["-f", fmt]
+    if output:
+        cmd += ["-o", output]
+    if summary_mode:
+        cmd.append("--summary")
+    for name in channel_names:
+        cmd += ["--channel-names", name]
+    return shlex.join(cmd)
 
 
 def _jsonable(obj):
@@ -170,6 +234,9 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 @click.command(context_settings={"help_option_names": ["-h", "--help"]},
                epilog=AGENT_EPILOG)
 @click.argument("audio", required=False)
+@click.option("--from-id", default=None, metavar="ID",
+              help="Fetch an existing transcript by id instead of submitting AUDIO: "
+                   "no upload, no new job. Waits if it is still processing.")
 @click.option("--api-key", default=None, envvar="ASSEMBLYAI_API_KEY",
               help="AssemblyAI API key.  [env: ASSEMBLYAI_API_KEY]")
 @click.option("-f", "--format", "output_format",
@@ -263,6 +330,7 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 @click.version_option(__version__, "-V", "--version")
 def cli(
     audio,
+    from_id,
     api_key,
     output_format,
     output,
@@ -312,6 +380,7 @@ def cli(
         transcribe call.m4a -f json | jq '.text'
         transcribe lecture.mp3 -f srt -o lecture.srt
         transcribe https://example.com/audio.mp3
+        transcribe --from-id <transcript id> -f srt
     """
     # -- Doctor mode --
     if doctor:
@@ -331,7 +400,9 @@ def cli(
         return
 
     # -- Validate input --
-    if audio is None:
+    if from_id is not None:
+        _check_from_id_usage(click.get_current_context())
+    elif audio is None:
         # Bare invocation: show full help (with agent note) instead of an error
         ctx = click.get_current_context()
         click.echo(ctx.get_help())
@@ -348,6 +419,8 @@ def cli(
             "Must specify both --min-speakers and --max-speakers together."
         )
 
+    resume_channel_names = channel_names
+
     # Validate channel-names for multichannel-only mode (no speaker diarization)
     if multichannel and not speaker_labels and not speakers_expected:
         if channel_names and len(channel_names) != 2:
@@ -356,10 +429,12 @@ def cli(
                 f"Got {len(channel_names)}."
             )
         if not channel_names:
-            channel_names = ("Me", "Them")
+            from transcribe_cli.base import DEFAULT_CHANNEL_NAMES
+
+            channel_names = DEFAULT_CHANNEL_NAMES
 
     # Validate file exists (skip for URLs)
-    if not _is_url(audio) and not Path(audio).exists():
+    if from_id is None and not _is_url(audio) and not Path(audio).exists():
         raise click.UsageError(f"File not found: {audio}")
 
     options = {
@@ -421,7 +496,39 @@ def cli(
             "Set ASSEMBLYAI_API_KEY env var or pass --api-key <key>"
         )
 
+    if output:
+        _check_writable(output, "--output")
+    if progress_jsonl and progress_jsonl != "-":
+        _check_writable(progress_jsonl, "--progress-jsonl")
+
     # -- Transcribe --
+    provider = None
+
+    def _report_failure(message: str, prefix: str = ""):
+        """Report an error and, if a job exists, how to get its result."""
+        error = {"error": message}
+        job_id = getattr(provider, "job_id", None)
+        if isinstance(job_id, str):
+            error["transcript_id"] = job_id
+            error["resume"] = _resume_command(
+                job_id, output_format, output, summary_mode, resume_channel_names
+            )
+        if output_format == "json":
+            click.echo(json.dumps(error))
+        else:
+            click.echo(prefix + message, err=True)
+        if "resume" in error:
+            source = click.get_current_context().get_parameter_source("api_key")
+            key_note = (
+                " (add your --api-key)" if source is click.core.ParameterSource.COMMANDLINE else ""
+            )
+            click.echo(
+                f"Transcript id: {job_id}\n"
+                f"Get the result without uploading or paying again{key_note}:\n"
+                f"  {error['resume']}",
+                err=True,
+            )
+
     try:
         from transcribe_cli.providers import get_provider
 
@@ -430,11 +537,15 @@ def cli(
 
         provider = get_provider("assemblyai", api_key=api_key)
 
-        if verbose:
-            source = Path(audio).name if not _is_url(audio) else audio
-            click.echo(f"Transcribing {source}...", err=True)
-
-        result = provider.timed_transcribe(audio, **options)
+        if from_id is not None:
+            if verbose:
+                click.echo(f"Fetching transcript {from_id}...", err=True)
+            result = provider.timed_fetch(from_id, **options)
+        else:
+            if verbose:
+                source = Path(audio).name if not _is_url(audio) else audio
+                click.echo(f"Transcribing {source}...", err=True)
+            result = provider.timed_transcribe(audio, **options)
 
         if summary_mode:
             # Format the transcript content for the output file
@@ -443,15 +554,18 @@ def cli(
         else:
             _emit_result(result, output_format, output, verbose)
 
-    except (ValueError, RuntimeError) as e:
-        if output_format == "json":
-            click.echo(json.dumps({"error": str(e)}))
-        else:
-            click.echo(f"Error: {e}", err=True)
+    except BrokenPipeError:
+        raise  # e.g. piped to head; click exits quietly
+    except (ValueError, RuntimeError, OSError) as e:
+        _report_failure(str(e), prefix="Error: ")
         sys.exit(1)
     except KeyboardInterrupt:
-        click.echo("\nInterrupted.", err=True)
+        _report_failure("Interrupted.", prefix="\n")
         sys.exit(130)
+    except Exception as e:
+        # A bug, so keep the traceback, but don't lose the paid result
+        _report_failure(f"Unexpected error: {type(e).__name__}")
+        raise
 
 
 if __name__ == "__main__":
