@@ -294,7 +294,10 @@ def test_interrupt_after_submission_reports_id(run, api):
     }
 
 
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+needs_sighup = pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP on Windows")
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", pytest.param("SIGHUP", marks=needs_sighup)])
 def test_termination_after_submission_reports_id(run, api, name):
     signum = getattr(signal, name)
     previous = signal.signal(signum, signal.SIG_DFL)
@@ -307,6 +310,7 @@ def test_termination_after_submission_reports_id(run, api, name):
     assert f"--from-id {JOB}" in result.stderr
 
 
+@needs_sighup
 def test_ignored_hangup_stays_ignored(run, api):
     previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as nohup does
     try:
