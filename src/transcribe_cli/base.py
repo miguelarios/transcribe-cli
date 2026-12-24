@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 from abc import ABC, abstractmethod
@@ -124,16 +125,20 @@ class TranscriptionResult:
 
         If output_path is provided, the transcript is written there using
         output_content (the formatted transcript). Otherwise, the full JSON
-        payload is saved to a temp file.
+        payload is saved to a new temp file that only the user can read.
         """
         if output_path:
             out_file = Path(output_path)
             out_file.write_text(output_content or self.to_text(), encoding="utf-8")
         else:
-            tmp_dir = Path(tempfile.gettempdir()) / "transcribe-cli"
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-            out_file = tmp_dir / f"{self.metadata.get('id', 'transcript')}.json"
-            out_file.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False))
+            # mkstemp gives mode 0600 and a name nobody can prepare in advance.
+            # Transcripts can be private, and the temp folder is often shared.
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f"transcribe-{self.metadata.get('id', 'transcript')}-", suffix=".json"
+            )
+            out_file = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
 
         word_count = len(self.text.split())
         speakers = {s.speaker for s in self.segments if s.speaker}

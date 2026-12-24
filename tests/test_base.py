@@ -1,5 +1,13 @@
 """Tests for base data classes and output formatting."""
 
+import json
+import os
+import stat
+import tempfile
+from pathlib import Path
+
+import pytest
+
 from transcribe_cli.base import Segment, TranscriptionResult
 
 
@@ -120,7 +128,6 @@ def test_to_text_no_segments_returns_text():
 
 
 def test_to_ndjson_one_object_per_segment():
-    import json
 
     result = TranscriptionResult(
         text="Hi. Hey.",
@@ -139,7 +146,6 @@ def test_to_ndjson_one_object_per_segment():
 
 
 def test_to_ndjson_no_segments_falls_back_to_text():
-    import json
 
     result = TranscriptionResult(text="Just text")
     lines = result.to_ndjson().splitlines()
@@ -180,3 +186,20 @@ def test_to_summary():
     written = Path(out_path).read_text()
     assert written == formatted
     Path(out_path).unlink()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_summary_temp_file_is_private(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    old_umask = os.umask(0)  # the most permissive setting
+    try:
+        result = TranscriptionResult(text="Olá", metadata={"id": "t1"})
+        first, second = result.to_summary()["file"], result.to_summary()["file"]
+    finally:
+        os.umask(old_umask)
+
+    assert first != second  # never reuses, or follows, an existing path
+    for name in (first, second):
+        assert os.path.dirname(name) == str(tmp_path)
+        assert stat.S_IMODE(os.stat(name).st_mode) == 0o600
+        assert json.loads(Path(name).read_text(encoding="utf-8"))["text"] == "Olá"
