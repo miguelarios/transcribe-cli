@@ -14,7 +14,7 @@ def _mock_transcript(utterances=None):
     transcript.utterances = utterances
     transcript.get_sentences.return_value = []
     transcript.language_code = "en_us"
-    transcript.audio_duration = 1000
+    transcript.audio_duration = 1
     transcript.id = "test-id"
     return transcript
 
@@ -192,7 +192,7 @@ def test_transcribe_basic(mock_aai):
     mock_transcript.text = "Hello world"
     mock_transcript.id = "test-id"
     mock_transcript.language_code = "en_us"
-    mock_transcript.audio_duration = 5000
+    mock_transcript.audio_duration = 5
     mock_transcript.confidence = 0.95
     mock_transcript.utterances = None
     mock_transcript.entities = None
@@ -222,6 +222,7 @@ def test_transcribe_basic(mock_aai):
     assert len(result.segments) == 1
     assert result.segments[0].start == 0.0
     assert result.segments[0].end == 5.0
+    assert result.duration_seconds == 5.0  # the API reports seconds
 
 
 @patch("transcribe_cli.providers.assemblyai.aai")
@@ -240,7 +241,7 @@ def test_transcribe_with_speaker_labels(mock_aai):
     mock_transcript.text = "Hello"
     mock_transcript.id = "test-id"
     mock_transcript.language_code = "en_us"
-    mock_transcript.audio_duration = 2000
+    mock_transcript.audio_duration = 2
     mock_transcript.confidence = 0.9
     mock_transcript.utterances = [mock_utt]
     mock_transcript.entities = None
