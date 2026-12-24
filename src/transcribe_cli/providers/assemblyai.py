@@ -193,6 +193,7 @@ class AssemblyAIProvider(TranscriptionProvider):
         **options,
     ) -> TranscriptionResult:
         aai.settings.api_key = self.api_key
+        self._install_word_skipping()
 
         progress_callback = options.pop("progress_callback", None)
         config_kwargs = self.build_config_kwargs(**options)
@@ -295,6 +296,38 @@ class AssemblyAIProvider(TranscriptionProvider):
             duration_seconds=(transcript.audio_duration or 0) / 1000.0,
             metadata=meta,
         )
+
+    @staticmethod
+    def _skip_words(response) -> None:
+        """httpx response hook: empty the per-word lists when the SDK parses the JSON.
+
+        The SDK builds an object for every word, up to three times over, and
+        nothing here uses them. Data of any other shape is passed on untouched.
+        """
+
+        def parse(**kwargs):
+            # Restore the real method first: it is needed now, and leaving this
+            # one in place would be a reference cycle that keeps the body alive.
+            del response.json
+            data = response.json(**kwargs)
+            if isinstance(data, dict):
+                items = [data]
+                for key in ("utterances", "sentences"):
+                    if isinstance(data.get(key), list):
+                        items += data[key]
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("words"), list):
+                        item["words"] = []
+            return data
+
+        response.json = parse
+
+    @classmethod
+    def _install_word_skipping(cls) -> None:
+        # The default client is the one every SDK call here uses
+        hooks = aai.Client.get_default().http_client.event_hooks["response"]
+        if cls._skip_words not in hooks:
+            hooks.append(cls._skip_words)
 
     @classmethod
     def is_available(cls) -> bool:

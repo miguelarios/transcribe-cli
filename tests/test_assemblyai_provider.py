@@ -1,7 +1,11 @@
 """Tests for AssemblyAI provider."""
 
-import pytest
+import json
 from unittest.mock import MagicMock, patch
+
+import assemblyai as aai
+import httpx
+import pytest
 
 from transcribe_cli.providers.assemblyai import DEFAULT_REDACT_POLICIES, AssemblyAIProvider
 
@@ -274,3 +278,100 @@ def test_transcribe_error_raises(mock_aai):
     provider = AssemblyAIProvider(api_key="test-key")
     with pytest.raises(RuntimeError, match="Something went wrong"):
         provider.transcribe("test.mp3")
+
+
+# -- Skipping per-word data, with the real SDK on a fake network --
+
+WORD = {"text": "hi", "start": 0, "end": 900, "confidence": 0.9, "speaker": "A"}
+TURN = {"text": "hi there", "start": 0, "end": 1500, "confidence": 0.8, "speaker": "A"}
+
+
+@pytest.fixture
+def sdk(monkeypatch):
+    """Serve canned replies to the real SDK: sdk(transcript={...}, sentences={...})."""
+    monkeypatch.setattr(aai.Client, "_default", None)
+    monkeypatch.setattr(aai.settings, "api_key", None)
+    replies = {}
+
+    def handle(self, request):
+        path = request.url.path
+        if path.endswith("/sentences"):
+            return replies["sentences"]
+        return replies["transcript"]
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+
+    def serve(transcript, sentences=None, status=200):
+        base = {"id": "t1", "audio_url": "https://x/a.mp3", "status": "completed"}
+        body = json.dumps({**base, **transcript}).encode()
+        replies["transcript"] = httpx.Response(status, content=body)
+        replies["sentences"] = httpx.Response(
+            200,
+            json={"confidence": 0.9, "audio_duration": 2, "sentences": sentences or []},
+        )
+        return AssemblyAIProvider(api_key="test-key")
+
+    return serve
+
+
+def _count_words(monkeypatch):
+    """Record every word the SDK is asked to build an object for."""
+    seen = []
+    for model in (aai.types.TranscriptResponse, aai.types.SentencesResponse):
+        real = model.parse_obj
+
+        def spy(data, real=real):
+            for item in [data, *(data.get("utterances") or []), *(data.get("sentences") or [])]:
+                seen.extend(item.get("words") or [])
+            return real(data)
+
+        monkeypatch.setattr(model, "parse_obj", spy)
+    return seen
+
+
+@pytest.mark.parametrize("speaker_labels", [False, True])
+def test_words_never_reach_the_sdk_models(sdk, monkeypatch, speaker_labels):
+    turn = {**TURN, "words": [WORD, WORD]}
+    provider = sdk({"text": "hi there", "words": [WORD, WORD], "utterances": [turn]}, [turn])
+    seen = _count_words(monkeypatch)
+
+    result = provider.transcribe("https://x/a.mp3", speaker_labels=speaker_labels)
+
+    assert seen == []
+    assert result.text == "hi there"
+    [segment] = result.segments
+    assert (segment.text, segment.start, segment.end) == ("hi there", 0.0, 1.5)
+    assert (segment.confidence, segment.speaker) == (0.8, "A" if speaker_labels else None)
+
+
+def test_word_skipping_is_installed_once(sdk):
+    provider = sdk({"text": "hi"})
+    provider.transcribe("https://x/a.mp3")
+    provider.transcribe("https://x/a.mp3")
+    hooks = aai.Client.get_default().http_client.event_hooks["response"]
+    assert hooks.count(AssemblyAIProvider._skip_words) == 1
+
+
+def test_api_errors_still_reported(sdk):
+    provider = sdk({"error": "Invalid API key"}, status=401)
+    with pytest.raises(Exception, match="Invalid API key"):
+        provider.transcribe("https://x/a.mp3")
+
+
+@pytest.mark.parametrize("body", [
+    b"[1, 2]",
+    b'"words"',
+    b'{"words": null, "utterances": null, "sentences": {"words": [1]}}',
+    b'{"words": "abc", "utterances": [1, null, {"text": "a"}, {"words": {"a": 1}}]}',
+])
+def test_unexpected_json_is_left_alone(body):
+    response = httpx.Response(200, content=body)
+    AssemblyAIProvider._skip_words(response)
+    assert response.json() == json.loads(body)
+
+
+def test_invalid_json_still_raises():
+    response = httpx.Response(200, content=b"<html>")
+    AssemblyAIProvider._skip_words(response)
+    with pytest.raises(json.JSONDecodeError):
+        response.json()
