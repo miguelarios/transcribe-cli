@@ -292,7 +292,7 @@ class AssemblyAIProvider(TranscriptionProvider):
             text=transcript.text or "",
             segments=segments,
             language=transcript.language_code,
-            duration_seconds=(transcript.audio_duration or 0) / 1000.0,
+            duration_seconds=float(transcript.audio_duration or 0),  # already in seconds
             metadata=meta,
         )
 
