@@ -376,3 +376,12 @@ def test_api_key_is_never_printed(run, api):
     result = run("--api-key", KEY)
     assert KEY not in result.output
     assert "add your --api-key" in result.stderr
+
+
+def test_option_rejected_before_submission_is_not_blamed_on_the_api(run, api):
+    result = run("--redact-pii", "--redact-policies", "person_nam")
+    assert result.exit_code == 1
+    assert "redact_pii_policies" in result.stderr
+    assert "Unreadable answer" not in result.stderr
+    assert "may have been accepted" not in result.stderr
+    assert api.count("submit") == 0

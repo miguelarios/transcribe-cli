@@ -231,14 +231,18 @@ class AssemblyAIProvider(TranscriptionProvider):
             message = f"Network error talking to AssemblyAI: {message}"
             maybe_accepted = not isinstance(error, NOT_SENT)
         else:
-            message = f"Unreadable answer from AssemblyAI: {message}"
             maybe_accepted = True
 
-        # httpx errors carry their request; otherwise there was a response
+        # httpx errors carry their request; otherwise there may be a response
         request = getattr(error, "_request", None)
         if request is None and not isinstance(error, httpx.HTTPError):
             response = aai.Client.get_default().last_response
             request = response.request if response is not None else None
+            # Else the SDK rejected an option before sending the job
+            if not isinstance(error, AssemblyAIError) and request is not None and (
+                "/transcript" in request.url.path
+            ):
+                message = f"Unreadable answer from AssemblyAI: {message}"
         if (
             maybe_accepted
             and request is not None
