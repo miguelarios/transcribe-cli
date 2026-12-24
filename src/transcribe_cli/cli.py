@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 
 import click
@@ -15,15 +17,68 @@ def _is_url(value: str) -> bool:
     return value.startswith("http://") or value.startswith("https://")
 
 
+# Total seconds --doctor waits for its network checks, however many addresses a
+# host resolves to. httpx's own timeout applies to each address and each step, so
+# it does not bound the total. This leaves room for a full 10 s step (one dead
+# address, or a slow answer) plus DNS, TCP and TLS on a link with 600 ms round trips.
+_DOCTOR_NETWORK_LIMIT = 15.0
+
+
+def _doctor_check_key(api_key: str) -> tuple[str, str]:
+    import httpx
+
+    try:
+        resp = httpx.get(
+            "https://api.assemblyai.com/v2/transcript",
+            params={"limit": 1},
+            headers={"authorization": api_key},
+            timeout=10,
+        )
+    except httpx.LocalProtocolError:
+        # The original message quotes the header value, which is the API key.
+        return "warn", ("could not reach AssemblyAI: the API key contains characters "
+                        "not allowed in an HTTP header (such as a trailing newline)")
+    except Exception as e:  # network unreachable, DNS, timeout, ...
+        return "warn", f"could not reach AssemblyAI: {e}"
+    if resp.status_code == 200:
+        return "pass", "API key accepted by AssemblyAI"
+    if resp.status_code == 401:
+        return "fail", "API key rejected by AssemblyAI (401)"
+    return "warn", f"unexpected response from AssemblyAI: {resp.status_code}"
+
+
+def _doctor_check_update() -> tuple[str, str]:
+    import httpx
+
+    try:
+        resp = httpx.get("https://pypi.org/pypi/transcriber-cli/json", timeout=10)
+        latest = resp.json()["info"]["version"]
+    except Exception as e:
+        return "warn", f"could not check PyPI for updates: {e}"
+    if str(latest) == __version__:
+        return "pass", f"up to date ({__version__})"
+    return "warn", f"update available: {__version__} -> {latest}"
+
+
+def _start_check(func, *args) -> tuple[threading.Thread, list[tuple[str, str]]]:
+    """Run func in the background; its result is appended to the returned list."""
+    result: list[tuple[str, str]] = []
+    # Daemon, so a check that is still hanging cannot hold up process exit.
+    thread = threading.Thread(target=lambda: result.append(func(*args)), daemon=True)
+    thread.start()
+    return thread, result
+
+
 def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
     """Diagnose setup/environment issues. Returns process exit code."""
-    from transcribe_cli import __version__
     from transcribe_cli.providers import list_providers as _list
 
     checks: list[dict] = []
 
     def check(name: str, status: str, message: str):
         checks.append({"name": name, "status": status, "message": message})
+        if fmt != "json":
+            click.echo(f"[{status:>4}] {name}: {message}")
 
     # API key present
     if api_key:
@@ -53,37 +108,23 @@ def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
         check("key_valid", "skip", "skipped (--offline)")
         check("update", "skip", "skipped (--offline)")
     else:
-        import httpx
+        # Import before the clock starts, and once rather than in both threads.
+        import httpx  # noqa: F401
 
-        if api_key:
-            try:
-                resp = httpx.get(
-                    "https://api.assemblyai.com/v2/transcript",
-                    params={"limit": 1},
-                    headers={"authorization": api_key},
-                    timeout=10,
-                )
-                if resp.status_code == 200:
-                    check("key_valid", "pass", "API key accepted by AssemblyAI")
-                elif resp.status_code == 401:
-                    check("key_valid", "fail", "API key rejected by AssemblyAI (401)")
-                else:
-                    check("key_valid", "warn",
-                          f"unexpected response from AssemblyAI: {resp.status_code}")
-            except Exception as e:  # network unreachable, DNS, timeout, ...
-                check("key_valid", "warn", f"could not reach AssemblyAI: {e}")
+        deadline = time.monotonic() + _DOCTOR_NETWORK_LIMIT
+        key_check = _start_check(_doctor_check_key, api_key) if api_key else None
+        update_check = _start_check(_doctor_check_update)
+
+        def report(name: str, started, on_timeout: str):
+            thread, result = started
+            thread.join(max(0.0, deadline - time.monotonic()))
+            check(name, *(result[0] if result else ("warn", on_timeout)))
+
+        if key_check:
+            report("key_valid", key_check, "could not reach AssemblyAI: timed out")
         else:
             check("key_valid", "skip", "skipped (no API key)")
-
-        try:
-            resp = httpx.get("https://pypi.org/pypi/transcriber-cli/json", timeout=10)
-            latest = resp.json()["info"]["version"]
-            if str(latest) == __version__:
-                check("update", "pass", f"up to date ({__version__})")
-            else:
-                check("update", "warn", f"update available: {__version__} -> {latest}")
-        except Exception as e:
-            check("update", "warn", f"could not check PyPI for updates: {e}")
+        report("update", update_check, "could not check PyPI for updates: timed out")
 
     summary = {
         "passed": sum(1 for c in checks if c["status"] == "pass"),
@@ -97,8 +138,6 @@ def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
         click.echo(json.dumps(
             {"ok": ok, "summary": summary, "checks": checks}, indent=2))
     else:
-        for c in checks:
-            click.echo(f"[{c['status']:>4}] {c['name']}: {c['message']}")
         click.echo(
             f"\n{summary['passed']} passed, {summary['warned']} warned, "
             f"{summary['failed']} failed, {summary['skipped']} skipped"
