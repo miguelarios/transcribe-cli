@@ -20,6 +20,7 @@ tests/
 ├── test_base.py             # Data class and output format tests
 ├── test_registry.py         # Provider registry tests
 ├── test_assemblyai_provider.py  # AssemblyAI provider tests (mocked)
+├── test_recovery.py         # --from-id, retries, failure reporting (fake HTTP transport)
 └── test_cli.py              # CLI integration tests
 ```
 
