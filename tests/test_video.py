@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,10 @@ import pytest
 
 from transcribe_cli.providers.assemblyai import AssemblyAIProvider
 from transcribe_cli.video import audio_track
+
+pytestmark = pytest.mark.skipif(
+    os.name != "posix", reason="elsewhere, videos are always uploaded whole"
+)
 
 VIDEO = {"codec_type": "video", "codec_name": "h264", "start_time": "0.0",
          "disposition": {"attached_pic": 0}}
@@ -162,7 +167,6 @@ def test_interrupt_while_copying_deletes_temp(video, fake, tmp):
     assert not list(tmp.iterdir())
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
 @pytest.mark.parametrize("name", ["SIGKILL", "SIGTERM"])
 def test_kill_while_copying_leaves_nothing(video, tmp, name):
     script = f"""
@@ -287,3 +291,59 @@ def test_real_truncated_video_is_sent_whole(tmp_path):
     os.truncate(source, os.path.getsize(source) // 2)
     with audio_track(source) as track:
         assert track is None
+
+
+def _box(kind, body):
+    return struct.pack(">I4s", len(body) + 8, kind) + body
+
+
+def _boxes(data):
+    """Split MP4 data into (type, body) pairs."""
+    pos = 0
+    while pos < len(data):
+        size, kind = struct.unpack_from(">I4s", data, pos)
+        yield kind, data[pos + 8:pos + size]
+        pos += size
+
+
+def _keep_pieces(source, dest, pieces):
+    """Edit an MP4 the way phones do: list the (start, seconds) pieces to play."""
+    top = list(_boxes(open(source, "rb").read()))
+    assert top[-1][0] == b"moov"  # last, so that growing it moves no media data
+    moov = list(_boxes(top.pop()[1]))
+    movie_scale = struct.unpack_from(">I", dict(moov)[b"mvhd"], 12)[0]
+    new = b""
+    for kind, body in moov:
+        if kind == b"trak":
+            parts = [(k, b) for k, b in _boxes(body) if k != b"edts"]
+            mdhd = dict(_boxes(dict(parts)[b"mdia"]))[b"mdhd"]
+            scale = struct.unpack_from(">I", mdhd, 12)[0]
+            edits = struct.pack(">II", 0, len(pieces)) + b"".join(
+                struct.pack(">IiI", seconds * movie_scale, start * scale, 0x10000)
+                for start, seconds in pieces
+            )
+            parts.insert(1, (b"edts", _box(b"elst", edits)))
+            body = b"".join(_box(k, b) for k, b in parts)
+        new += _box(kind, body)
+    with open(dest, "wb") as f:
+        f.write(b"".join(_box(k, b) for k, b in [*top, (b"moov", new)]))
+    return str(dest)
+
+
+@needs_ffmpeg
+def test_real_video_with_a_piece_cut_out_is_sent_whole(tmp_path):
+    """Copying would keep part of the cut piece and shift every later timestamp.
+
+    Only ffmpeg's warning reveals this, so run it against real ffmpeg versions.
+    """
+    whole = _make_video(tmp_path / "whole.mp4", "-c:v", "mpeg4", "-c:a", "aac")
+    one_piece = _keep_pieces(whole, tmp_path / "one.mp4", [(1, 2)])
+    with audio_track(one_piece) as track:
+        (tmp_path / "sent").write_bytes(track.read())
+    assert _decoded(tmp_path / "sent") == _decoded(one_piece)
+
+    two_pieces = _keep_pieces(whole, tmp_path / "two.mp4", [(0, 1), (3, 1)])
+    messages = []
+    with audio_track(two_pieces, messages.append) as track:
+        assert track is None
+    assert "monoton" in messages[0]
