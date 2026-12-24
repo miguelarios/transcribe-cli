@@ -396,6 +396,15 @@ def cli(
         from transcribe_cli.providers.assemblyai import AssemblyAIProvider
 
         config = AssemblyAIProvider.build_config_kwargs(**options)
+        if redact_policies:  # the only free-form values the SDK checks
+            try:
+                AssemblyAIProvider.check_config(config)
+            except ValueError as e:
+                if output_format == "json":
+                    click.echo(json.dumps({"error": str(e)}))
+                else:
+                    click.echo(f"Error: {e}", err=True)
+                sys.exit(1)
         click.echo(json.dumps(
             {"provider": "assemblyai", "audio": audio, "config": config},
             indent=2, ensure_ascii=False, default=_jsonable,
