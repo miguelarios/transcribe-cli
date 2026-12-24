@@ -321,7 +321,7 @@ def cli(
     if list_providers:
         from transcribe_cli.providers import list_providers as _list
 
-        providers = _list()
+        providers = _list(quick=True)
         if output_format == "json":
             click.echo(json.dumps(providers, indent=2))
         else:

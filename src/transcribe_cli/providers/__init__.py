@@ -32,12 +32,15 @@ def get_provider(name: str, **kwargs) -> TranscriptionProvider:
     return cls(**kwargs)
 
 
-def list_providers() -> list[dict]:
-    """List all registered providers with availability status."""
+def list_providers(quick: bool = False) -> list[dict]:
+    """List all registered providers with availability status.
+
+    quick=True only checks that dependencies are installed, not that they import.
+    """
     return [
         {
             "name": name,
-            "available": cls.is_available(),
+            "available": cls.is_installed() if quick else cls.is_available(),
             "extras": cls.required_extras(),
         }
         for name, cls in sorted(_PROVIDERS.items())

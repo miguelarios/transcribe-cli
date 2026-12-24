@@ -1,6 +1,8 @@
 """Tests for CLI entry point."""
 
 import json
+import subprocess
+import sys
 
 import pytest
 from click.testing import CliRunner
@@ -196,3 +198,41 @@ def test_min_without_max_errors(runner):
         ])
         assert result.exit_code != 0
         assert "both" in result.output.lower()
+
+
+@pytest.mark.parametrize("args", [
+    ["--list-providers"],
+    ["https://example.com/a.mp3", "--dry-run"],
+    ["https://example.com/a.mp3", "--dry-run", "--summarize"],
+])
+def test_offline_commands_do_not_import_sdk(args):
+    # Subprocess: other tests import the SDK into this one
+    code = (
+        "import sys\n"
+        "from transcribe_cli.cli import cli\n"
+        "cli(sys.argv[1:], standalone_mode=False)\n"
+        "sys.exit('assemblyai' in sys.modules)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code, *args], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "assemblyai" in result.stdout
+
+
+def test_doctor_detects_broken_sdk(tmp_path):
+    # Installed but fails to import
+    (tmp_path / "assemblyai.py").write_text("raise ImportError('broken')")
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv.pop(1))\n"
+        "from transcribe_cli.cli import cli\n"
+        "cli()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path),
+         "--doctor", "--offline", "--api-key", "k", "-f", "json"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 1, result.stderr
+    checks = {c["name"]: c["status"] for c in json.loads(result.stdout)["checks"]}
+    assert checks["sdk"] == "fail"
+    assert checks["providers"] == "fail"
