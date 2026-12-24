@@ -1,7 +1,11 @@
 """Tests for CLI entry point."""
 
 import json
+import subprocess
+import sys
+import threading
 
+import httpx
 import pytest
 from click.testing import CliRunner
 from unittest.mock import MagicMock, patch
@@ -175,6 +179,116 @@ def test_doctor_human_output(runner):
     assert result.exit_code == 0
     assert "api_key" in result.output
     assert "pass" in result.output
+
+
+def _is_pypi(url):
+    return "pypi.org" in url
+
+
+def _doctor_response(url):
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"info": {"version": __version__}}
+    return resp
+
+
+def _run_online_doctor(runner, get, *args, key="test"):
+    with patch.dict("os.environ", {"ASSEMBLYAI_API_KEY": key}):
+        with patch("httpx.get", side_effect=get):
+            return runner.invoke(cli, ["--doctor", *args])
+
+
+def test_doctor_runs_network_checks_at_the_same_time(runner):
+    both_started = threading.Barrier(2)
+
+    def get(url, **kwargs):
+        both_started.wait(timeout=10)  # raises if the other check has not started
+        return _doctor_response(url)
+
+    result = _run_online_doctor(runner, get)
+    assert result.output.splitlines()[3:] == [
+        "[pass] key_valid: API key accepted by AssemblyAI",
+        f"[pass] update: up to date ({__version__})",
+        "",
+        "5 passed, 0 warned, 0 failed, 0 skipped",
+    ]
+
+
+def test_doctor_prints_each_check_as_soon_as_it_is_known(runner):
+    key_valid_printed = threading.Event()
+    printed_before_network = []
+    lines = []
+
+    def echo(message):
+        lines.append(message)
+        if "key_valid" in message:
+            key_valid_printed.set()
+
+    def get(url, **kwargs):
+        if _is_pypi(url):
+            assert key_valid_printed.wait(timeout=10)
+        else:
+            printed_before_network.extend(lines)
+        return _doctor_response(url)
+
+    with patch("transcribe_cli.cli.click.echo", side_effect=echo):
+        _run_online_doctor(runner, get)
+    assert [line.split()[1] for line in printed_before_network] == [
+        "api_key:", "sdk:", "providers:"]
+    assert lines[4] == f"[pass] update: up to date ({__version__})"
+
+
+@pytest.mark.parametrize("hanging", ["key_valid", "update"])
+def test_doctor_keeps_the_finished_check_when_the_other_hangs(runner, hanging):
+    release = threading.Event()
+
+    def get(url, **kwargs):
+        if _is_pypi(url) == (hanging == "update"):
+            release.wait(timeout=30)
+        return _doctor_response(url)
+
+    try:
+        with patch("transcribe_cli.cli._DOCTOR_NETWORK_LIMIT", 0.5):
+            result = _run_online_doctor(runner, get, "-f", "json")
+    finally:
+        release.set()
+    data = json.loads(result.output)
+    assert list(data) == ["ok", "summary", "checks"]
+    assert [c["name"] for c in data["checks"]] == [
+        "api_key", "sdk", "providers", "key_valid", "update"]
+    checks = {c["name"]: c for c in data["checks"]}
+    assert checks[hanging]["status"] == "warn"
+    assert checks[hanging]["message"].endswith(": timed out")
+    assert data["summary"] == {"passed": 4, "warned": 1, "failed": 0, "skipped": 0}
+    assert result.exit_code == 0
+
+
+def test_doctor_process_exits_while_checks_hang():
+    code = (
+        "import time, httpx, transcribe_cli.cli as c\n"
+        "httpx.get = lambda *a, **k: time.sleep(120)\n"
+        "c._DOCTOR_NETWORK_LIMIT = 0.2\n"
+        "c.cli(['--doctor', '--api-key', 'test'])\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0
+    assert proc.stderr == ""
+    assert "3 passed, 2 warned, 0 failed, 0 skipped" in proc.stdout
+
+
+@pytest.mark.parametrize("args", [[], ["-f", "json"]])
+def test_doctor_never_prints_the_api_key(runner, args):
+    def get(url, headers=None, **kwargs):
+        if _is_pypi(url):
+            return _doctor_response(url)
+        # What httpx raises for a key with a trailing newline.
+        raise httpx.LocalProtocolError(
+            f"Illegal header value {headers['authorization'].encode()!r}")
+
+    result = _run_online_doctor(runner, get, *args, key="secret-key\n")
+    assert "secret-key" not in result.output
+    assert "trailing newline" in result.output
+    assert result.exit_code == 0
 
 
 def test_speaker_expected_with_range_errors(runner):
