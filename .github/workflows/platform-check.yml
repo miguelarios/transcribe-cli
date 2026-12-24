@@ -1,0 +1,25 @@
+# Throwaway: runs the open PRs' tests on macOS and Windows. Not for merging.
+name: platform-check
+on:
+  push:
+    branches: [claude/project-thread-fousa1-platform-check]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        pr: [video-audio, recover-by-id, lazy-startup, fail-fast, fast-doctor, lean-parse, summary-privacy]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: claude/project-thread-fousa1-${{ matrix.pr }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+      - if: matrix.pr == 'video-audio' && runner.os == 'macOS'
+        run: brew install ffmpeg && ffmpeg -version | head -1
+      - run: uv run --extra dev pytest tests/ -q -rs
