@@ -19,11 +19,16 @@ def _mock_transcript(utterances=None):
     return transcript
 
 
+def _set_job(mock_aai, transcript):
+    """Make the mocked SDK accept a job and then return transcript from the first poll."""
+    mock_aai.Transcriber.return_value.submit.return_value = transcript
+    mock_aai.Transcript.from_response.return_value = transcript
+    mock_aai.api.get_transcript.return_value = transcript
+
+
 def _transcribe_and_capture_config(mock_aai, **kwargs):
     """Run transcribe() against a mocked SDK; return the TranscriptionConfig kwargs."""
-    mock_aai.Transcriber.return_value.submit.return_value = _mock_transcript(
-        utterances=kwargs.pop("_utterances", None)
-    )
+    _set_job(mock_aai, _mock_transcript(utterances=kwargs.pop("_utterances", None)))
     provider = AssemblyAIProvider(api_key="test-key")
     result = provider.transcribe("audio.mp3", **kwargs)
     return mock_aai.TranscriptionConfig.call_args.kwargs, result
@@ -131,7 +136,7 @@ def test_progress_callback_url_skips_uploading_event(mock_aai, mock_time):
     done = _mock_transcript()
     done.status = mock_aai.TranscriptStatus.completed
     done.id = "t2"
-    mock_aai.Transcriber.return_value.submit.return_value = done
+    _set_job(mock_aai, done)
 
     events = []
     provider = AssemblyAIProvider(api_key="test-key")
@@ -201,9 +206,7 @@ def test_transcribe_basic(mock_aai):
     mock_sentence.confidence = 0.95
     mock_transcript.get_sentences.return_value = [mock_sentence]
 
-    mock_transcriber = MagicMock()
-    mock_transcriber.submit.return_value = mock_transcript
-    mock_aai.Transcriber.return_value = mock_transcriber
+    _set_job(mock_aai, mock_transcript)
     mock_aai.TranscriptStatus.error = "error"
 
     provider = AssemblyAIProvider(api_key="test-key")
@@ -241,9 +244,7 @@ def test_transcribe_with_speaker_labels(mock_aai):
     mock_transcript.summary = None
     mock_transcript.sentiment_analysis = None
 
-    mock_transcriber = MagicMock()
-    mock_transcriber.submit.return_value = mock_transcript
-    mock_aai.Transcriber.return_value = mock_transcriber
+    _set_job(mock_aai, mock_transcript)
     mock_aai.TranscriptStatus.error = "error"
 
     provider = AssemblyAIProvider(api_key="test-key")
@@ -259,9 +260,7 @@ def test_transcribe_error_raises(mock_aai):
     mock_transcript.status = mock_aai.TranscriptStatus.error
     mock_transcript.error = "Something went wrong"
 
-    mock_transcriber = MagicMock()
-    mock_transcriber.submit.return_value = mock_transcript
-    mock_aai.Transcriber.return_value = mock_transcriber
+    _set_job(mock_aai, mock_transcript)
 
     provider = AssemblyAIProvider(api_key="test-key")
     with pytest.raises(RuntimeError, match="Something went wrong"):

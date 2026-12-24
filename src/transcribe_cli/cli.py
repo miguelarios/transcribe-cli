@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
+import signal
 import sys
 from pathlib import Path
 
@@ -123,7 +125,7 @@ Note for AI/LLM agents:
   error, as transcript_id and resume) gives a --from-id command that fetches the
   result without a new job. Also use --from-id <id> -f <fmt> for another format.
   Transcript goes to stdout; progress/timing (-v) goes to stderr.
-  Exit codes: 0 success, 1 error, 130 interrupted.
+  Exit codes: 0 success, 1 error, 130 interrupted (143 SIGTERM, 129 SIGHUP).
   Set ASSEMBLYAI_API_KEY env var instead of passing --api-key.
   Use --list-providers -f json to discover available providers.
 """
@@ -172,6 +174,19 @@ def _check_writable(path: str, option: str):
         problem = e.strerror
     if problem:
         raise click.UsageError(f"Cannot write {option} {path}: {problem}")
+
+
+def _exit_on_termination():
+    """Turn SIGTERM and SIGHUP into SystemExit, so that the job id is reported."""
+    def _exit(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for name in ("SIGTERM", "SIGHUP"):  # Windows has no SIGHUP
+        signum = getattr(signal, name, None)
+        # Leave ignored signals alone: nohup ignores SIGHUP
+        if signum is not None and signal.getsignal(signum) is signal.SIG_DFL:
+            with contextlib.suppress(ValueError):  # not in the main thread
+                signal.signal(signum, _exit)
 
 
 def _resume_command(job_id, fmt, output, summary_mode, channel_names) -> str:
@@ -514,7 +529,8 @@ def cli(
                 job_id, output_format, output, summary_mode, resume_channel_names
             )
         if output_format == "json":
-            click.echo(json.dumps(error))
+            with contextlib.suppress(OSError):  # stdout may be gone; stderr may not
+                click.echo(json.dumps(error))
         else:
             click.echo(prefix + message, err=True)
         if "resume" in error:
@@ -529,6 +545,7 @@ def cli(
                 err=True,
             )
 
+    _exit_on_termination()
     try:
         from transcribe_cli.providers import get_provider
 
@@ -559,9 +576,9 @@ def cli(
     except (ValueError, RuntimeError, OSError) as e:
         _report_failure(str(e), prefix="Error: ")
         sys.exit(1)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit) as e:
         _report_failure("Interrupted.", prefix="\n")
-        sys.exit(130)
+        sys.exit(getattr(e, "code", 130))
     except Exception as e:
         # A bug, so keep the traceback, but don't lose the paid result
         _report_failure(f"Unexpected error: {type(e).__name__}")

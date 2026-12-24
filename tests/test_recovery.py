@@ -5,6 +5,7 @@ These run the real CLI, provider and SDK against a fake HTTP transport.
 
 import json
 import shlex
+import signal
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import patch
@@ -70,6 +71,7 @@ class FakeAPI:
         return {
             **self.job, "id": JOB, "text": "Hi. Hey.", "audio_duration": 2,
             "language_code": "en_us", "utterances": utterances if labelled else None,
+            "audio_channels": 2 if self.job.get("multichannel") else None,
             "summary": "A greeting." if self.job.get("summarization") else None,
             "entities": [{"text": "Hi", "entity_type": "person_name", "start": 0, "end": 9}]
             if self.job.get("entity_detection") else None,
@@ -161,6 +163,31 @@ def test_from_id_unknown_id_is_a_clean_error(run, api):
     assert api.count("poll") == 1
 
 
+@pytest.mark.parametrize("flags", [[], ["--speaker-labels"], ["--multichannel"],
+                                   ["--entities", "--summarize"]])
+def test_from_id_shows_every_result_when_options_are_not_echoed(run, api, flags):
+    original = run(*flags, "-f", "json")
+    render = api.poll
+    api.poll = lambda _: {k: v for k, v in render(_).items() if v is not True and v is not False}
+    fetched = run("--from-id", JOB, "-f", "json", new=False)
+    assert _without_timing(fetched.stdout, "json") == _without_timing(original.stdout, "json")
+
+
+def test_from_id_of_diarized_audio_ignores_channel_numbers(run, api):
+    api.job = {"audio_url": "x", "speaker_labels": True, "multichannel": False}
+    fetched = json.loads(run("--from-id", JOB, "-f", "json", new=False).stdout)
+    assert [s["speaker"] for s in fetched["segments"]] == ["A", "B"]
+
+
+def test_from_id_of_deleted_transcript_is_an_error(run, api):
+    api.job = {"audio_url": "http://deleted_by_user"}
+    api.final = {"status": "completed", "text": "Deleted by user."}
+    result = run("--from-id", JOB, new=False)
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == f"Error: Transcript {JOB} has been deleted from AssemblyAI\n"
+
+
 @pytest.mark.parametrize("args, message", [
     (["x.mp3"], "not both"),
     (["--speaker-labels"], "--speaker-labels"),
@@ -221,6 +248,7 @@ def test_long_retry_after_gives_up_instead_of_retrying_early(run, api, sleeps):
 @pytest.mark.parametrize("failure", [
     httpx.RemoteProtocolError("dropped"), httpx.ReadTimeout("slow"),
     httpx.Response(503, json={"error": "busy"}), httpx.Response(429, json={"error": "busy"}),
+    httpx.Response(502, text="<html>bad gateway</html>"), httpx.Response(200, text="<html>"),
 ])
 @pytest.mark.parametrize("kind", ["upload", "submit"])
 def test_posts_are_never_retried(run, api, sleeps, kind, failure):
@@ -231,8 +259,10 @@ def test_posts_are_never_retried(run, api, sleeps, kind, failure):
     assert api.count(kind) == 1
     assert api.count("poll") == 0
     assert sleeps() == []
-    lost_answer = kind == "submit" and isinstance(failure, Exception)
+    # 429 is a refusal; anything else may have come after the job was created
+    lost_answer = kind == "submit" and getattr(failure, "status_code", None) != 429
     assert ("may have been accepted" in result.stderr) == lost_answer
+    assert "<html>" not in result.stderr
 
 
 def test_exhausted_retries_report_id_and_resume_command(run, api, sleeps, tmp_path):
@@ -262,6 +292,28 @@ def test_interrupt_after_submission_reports_id(run, api):
         "error": "Interrupted.", "transcript_id": JOB,
         "resume": f"transcribe --from-id {JOB} -f json",
     }
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_termination_after_submission_reports_id(run, api, name):
+    signum = getattr(signal, name)
+    previous = signal.signal(signum, signal.SIG_DFL)
+    try:
+        with patch.object(api, "poll", lambda _: signal.raise_signal(signum)):
+            result = run()
+    finally:
+        signal.signal(signum, previous)
+    assert result.exit_code == 128 + signum
+    assert f"--from-id {JOB}" in result.stderr
+
+
+def test_ignored_hangup_stays_ignored(run, api):
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as nohup does
+    try:
+        assert run().exit_code == 0
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, previous)
 
 
 def test_interrupt_before_submission_has_no_id(run, api):

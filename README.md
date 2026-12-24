@@ -72,7 +72,7 @@ without uploading, waiting or paying again:
 transcribe --from-id <transcript id> -f srt -o lecture.srt
 ```
 
-If a run fails or is interrupted after the upload, the id and the exact command
+If a run fails, is interrupted or is terminated after the upload, the id and the exact command
 to resume are printed on stderr (and as `transcript_id` and `resume` in the
 `-f json` error). `--from-id` waits if the job is still running, and restores
 the original speaker labels, channels and analyses. The id of a successful run
