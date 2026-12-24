@@ -5,8 +5,8 @@ import json
 import os
 import shutil
 import signal
-import stat
 import subprocess
+import sys
 import tempfile
 from unittest.mock import MagicMock, patch
 
@@ -18,7 +18,11 @@ from transcribe_cli.video import audio_track
 VIDEO = {"codec_type": "video", "codec_name": "h264", "start_time": "0.0",
          "disposition": {"attached_pic": 0}}
 COVER = {"codec_type": "video", "codec_name": "mjpeg", "disposition": {"attached_pic": 1}}
-AAC = {"codec_type": "audio", "codec_name": "aac", "start_time": "0.0"}
+AAC = {"index": 1, "codec_type": "audio", "codec_name": "aac", "codec_tag_string": "mp4a",
+       "start_time": "0.0", "disposition": {"default": 1}}
+# The Spatial Audio track of an iPhone 16 video, which ffprobe gives no codec name
+APAC = {"index": 2, "codec_type": "audio", "codec_tag_string": "apac", "start_time": "0.0",
+        "disposition": {"default": 0}}
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +31,7 @@ def tmp(tmp_path, monkeypatch):
     folder = tmp_path / "tmp"
     folder.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    monkeypatch.setattr("transcribe_cli.video.MIN_VIDEO_BYTES", 1000)
     return folder
 
 
@@ -43,17 +48,14 @@ class FakeFFmpeg:
     def __init__(self, streams=(VIDEO, AAC), audio=b"a" * 100, returncode=0, stderr=b"", raises=None):
         self.streams, self.audio, self.returncode = list(streams), audio, returncode
         self.stderr, self.raises = stderr, raises
-        self.calls, self.modes = [], []
+        self.calls = []
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
         if cmd[0] == "/bin/ffprobe":
             out = json.dumps({"streams": self.streams, "format": {"start_time": "0.0"}})
             return subprocess.CompletedProcess(cmd, 0, out.encode(), b"")
-        dest = cmd[-1].removeprefix("file:")
-        self.modes.append(stat.S_IMODE(os.stat(dest).st_mode))
-        with open(dest, "wb") as f:
-            f.write(self.audio)
+        kwargs["stdout"].write(self.audio)
         if self.raises:
             raise self.raises
         return subprocess.CompletedProcess(cmd, self.returncode, b"", self.stderr)
@@ -69,15 +71,12 @@ def fake(monkeypatch):
     return install
 
 
-def test_video_yields_private_audio_copy(video, fake, tmp):
-    runner, messages = fake(), []
+def test_video_yields_unnamed_audio_copy(video, fake, tmp):
+    runner, messages = fake(stderr=b"[mov @ 0x1] [warning] unknown codec"), []
     with audio_track(video, messages.append) as track:
         assert track.read() == b"a" * 100
-        if os.name == "posix":
-            assert runner.modes == [0o600]
-            assert not list(tmp.iterdir())  # already unlinked while uploading
+        assert not list(tmp.iterdir())
     assert track.closed
-    assert not list(tmp.iterdir())
     assert "copy" in runner.calls[1]
     assert "visit.mp4" in messages[0] and "90% smaller" in messages[0]
 
@@ -85,13 +84,17 @@ def test_video_yields_private_audio_copy(video, fake, tmp):
 @pytest.mark.parametrize("setup, reason", [
     ({"streams": [VIDEO]}, "0 audio tracks"),
     ({"streams": [VIDEO, AAC, AAC]}, "2 audio tracks"),
-    ({"streams": [VIDEO, {**AAC, "codec_name": "wmav2"}]}, "wmav2"),
+    ({"streams": [VIDEO, {**AAC, "disposition": {"default": 0}}, APAC]}, "2 audio tracks"),
+    ({"streams": [VIDEO, APAC]}, "unknown, not aac"),
+    ({"streams": [VIDEO, {**AAC, "codec_name": "pcm_s16le"}]}, "pcm_s16le, not aac"),
     ({"streams": [VIDEO, {**AAC, "start_time": "3.0"}]}, "3.00s into the video"),
     ({"streams": [VIDEO, {"codec_type": "audio", "codec_name": "aac"}]}, "unexpected ffprobe"),
-    ({"returncode": 1, "stderr": b"No space left on device"}, "No space left"),
-    ({"stderr": b"partial file"}, "partial file"),
+    ({"returncode": 1, "stderr": b"[error] No space left on device"}, "No space left"),
+    ({"stderr": b"[mov @ 0x1] [error] partial file"}, "partial file"),
+    ({"stderr": b"[ipod @ 0x1] [warning] Non-monotonic DTS"}, "Non-monotonic"),
     ({"raises": OSError("exec failed")}, "exec failed"),
     ({"audio": b"a" * 950}, "much smaller"),
+    ({"audio": b""}, "much smaller"),
 ])
 def test_falls_back_to_whole_file(video, fake, tmp, setup, reason):
     fake(**setup)
@@ -101,6 +104,23 @@ def test_falls_back_to_whole_file(video, fake, tmp, setup, reason):
         assert not list(tmp.iterdir())
     assert len(messages) == 1
     assert "visit.mp4 whole" in messages[0] and reason in messages[0]
+
+
+def test_spatial_audio_video_sends_its_aac_track(video, fake):
+    runner = fake(streams=[VIDEO, APAC, {**AAC, "index": 3}])
+    with audio_track(video) as track:
+        assert track is not None
+    ffmpeg = runner.calls[1]
+    assert ffmpeg[ffmpeg.index("-map") + 1] == "0:3"
+
+
+def test_small_video_spawns_nothing(tmp_path, fake):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"v" * 999)
+    runner, messages = fake(), []
+    with audio_track(str(path), messages.append) as track:
+        assert track is None
+    assert not runner.calls and "already small" in messages[0]
 
 
 def test_missing_ffmpeg_falls_back(video, monkeypatch):
@@ -143,25 +163,27 @@ def test_interrupt_while_copying_deletes_temp(video, fake, tmp):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
-def test_kill_while_copying_deletes_temp(video, tmp, monkeypatch, name):
-    signum = getattr(signal, name)
-    if signal.getsignal(signum) != signal.SIG_DFL:
-        pytest.skip(f"{name} is already handled here")
-    runner = FakeFFmpeg()
-
-    def run(cmd, **kwargs):
-        result = runner(cmd, **kwargs)
-        if cmd[0] == "/bin/ffmpeg":
-            os.kill(os.getpid(), signum)
-        return result
-
-    monkeypatch.setattr("transcribe_cli.video.shutil.which", lambda n: f"/bin/{n}")
-    monkeypatch.setattr("transcribe_cli.video.subprocess.run", run)
-    with pytest.raises(SystemExit) as exit_info:
-        with audio_track(video):
-            pass
-    assert exit_info.value.code == 128 + signum
+@pytest.mark.parametrize("name", ["SIGKILL", "SIGTERM"])
+def test_kill_while_copying_leaves_nothing(video, tmp, name):
+    script = f"""
+import json, os, signal, subprocess, tempfile
+from transcribe_cli import video
+def run(cmd, stdout=None, **kwargs):
+    if "ffprobe" in cmd[0]:
+        info = {{"streams": {[VIDEO, AAC]!r}, "format": {{"start_time": "0.0"}}}}
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(info).encode(), b"")
+    stdout.write(b"a" * 100)
+    stdout.flush()
+    os.kill(os.getpid(), signal.{name})
+video.MIN_VIDEO_BYTES = 0
+video.shutil.which = lambda name: "/bin/" + name
+video.subprocess.run = run
+tempfile.tempdir = {str(tmp)!r}
+with video.audio_track({video!r}):
+    pass
+"""
+    proc = subprocess.run([sys.executable, "-c", script])
+    assert proc.returncode == -getattr(signal, name)
     assert not list(tmp.iterdir())
 
 
@@ -225,7 +247,7 @@ def _decoded(path):
 @needs_ffmpeg
 @pytest.mark.parametrize("filename, codec", [
     ("a: b.mp4", ["-c:v", "mpeg4", "-c:a", "aac"]),
-    ("a.mov", ["-c:v", "mpeg4", "-b:v", "8M", "-c:a", "pcm_s16le"]),
+    ("a.mov", ["-c:v", "mpeg4", "-c:a", "aac"]),
     ("a.mkv", ["-c:v", "mpeg4", "-c:a", "aac"]),
 ])
 def test_real_copy_decodes_identically(tmp_path, tmp, filename, codec):
@@ -235,6 +257,18 @@ def test_real_copy_decodes_identically(tmp_path, tmp, filename, codec):
         (tmp_path / "sent").write_bytes(track.read())
     assert _decoded(tmp_path / "sent") == _decoded(source)
     assert not list(tmp.iterdir())
+
+
+@needs_ffmpeg
+def test_real_trimmed_video_keeps_timing(tmp_path):
+    """A lossless trim hides the cut part behind an edit list, which must survive."""
+    whole = _make_video(tmp_path / "whole.mp4", "-c:v", "mpeg4", "-g", "50", "-c:a", "aac")
+    source = tmp_path / "trimmed.mp4"
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "1.3", "-i", whole,
+                    "-c", "copy", str(source)], check=True)
+    with audio_track(str(source)) as track:
+        (tmp_path / "sent").write_bytes(track.read())
+    assert _decoded(tmp_path / "sent") == _decoded(source)
 
 
 @needs_ffmpeg

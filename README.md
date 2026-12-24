@@ -67,9 +67,9 @@ transcribe https://example.com/audio.mp3
 
 If [ffmpeg](https://ffmpeg.org) is installed, only the audio track of a local
 video is uploaded, which is often 10 to 100 times smaller. The track is copied,
-not re-encoded, and the temporary copy is deleted right away. Without ffmpeg, or
-if the audio can't be copied safely, the whole file is uploaded. `-v` shows
-which was sent.
+not re-encoded, and nothing is left on disk. This covers videos over 5 MB with
+one AAC audio track, on macOS and Linux; anything else, or a video whose audio
+can't be copied safely, is uploaded whole. `-v` shows which was sent.
 
 ## Output Formats
 

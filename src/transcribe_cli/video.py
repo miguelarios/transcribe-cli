@@ -10,13 +10,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import subprocess
-import sys
 import tempfile
-import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -26,17 +23,13 @@ AUDIO_ONLY_EXTENSIONS = {
     ".mka", ".mp3", ".mpga", ".oga", ".ogg", ".opus", ".wav", ".weba", ".wma",
 }
 
-# Audio codec -> ffmpeg muxer, limited to containers AssemblyAI accepts
-# (m4a, webm, wav) that hold the codec without re-encoding.
-MUXERS = {
-    "aac": "ipod", "alac": "ipod", "ac3": "ipod",
-    "opus": "webm", "vorbis": "webm",
-    "pcm_s16le": "wav", "pcm_s24le": "wav",
-}
-
 # Audio that starts later than the video loses its offset once it is on its
 # own, which would shift every timestamp. Smaller offsets are codec padding.
 MAX_OFFSET_SECONDS = 0.05
+
+# Smaller files upload in under half a second at 100 Mbps, about what starting
+# ffprobe and ffmpeg can cost on a busy machine.
+MIN_VIDEO_BYTES = 5_000_000
 
 # Send the original unless the copy is at least 10% smaller.
 MAX_SIZE_RATIO = 0.9
@@ -46,13 +39,13 @@ class _KeepOriginal(Exception):
     """Why a video is uploaded whole."""
 
 
-def _muxer_for(path: str, ffprobe: str) -> str | None:
-    """Pick the output format; None if the file has no video to leave out."""
+def _pick_track(path: str, ffprobe: str) -> int | None:
+    """Return the index of the audio stream to send; None if there is no video."""
     proc = subprocess.run(
         [
             ffprobe, "-v", "error", "-print_format", "json", "-show_entries",
-            "format=start_time:stream=codec_type,codec_name,start_time"
-            ":stream_disposition=attached_pic",
+            "format=start_time:stream=index,codec_type,codec_name,codec_tag_string,start_time"
+            ":stream_disposition=default,attached_pic",
             f"file:{path}",
         ],
         stdin=subprocess.DEVNULL, capture_output=True,
@@ -68,50 +61,45 @@ def _muxer_for(path: str, ffprobe: str) -> str | None:
         return None
 
     audio = [s for s in streams if s.get("codec_type") == "audio"]
+    # iPhone 16 and later add a Spatial Audio (apac) version of the same recording;
+    # the default AAC track is its fallback (Apple TN3177)
+    ordinary = [s for s in audio if s.get("codec_tag_string") != "apac"]
+    if len(ordinary) == 1 and ordinary[0].get("disposition", {}).get("default"):
+        audio = ordinary
     if len(audio) != 1:
         raise _KeepOriginal(f"it has {len(audio)} audio tracks")
     codec = audio[0].get("codec_name", "unknown")
-    if codec not in MUXERS:
-        raise _KeepOriginal(f"its {codec} audio can't be copied to a supported format")
+    # AAC is what phones, screen recorders and meeting apps record. Copying PCM
+    # to wav loses the start of a trimmed video's edit list, shifting timestamps.
+    if codec != "aac":
+        raise _KeepOriginal(f"its audio is {codec}, not aac")
     # A missing start time raises KeyError: the offset is unknown, so keep the original
     offset = float(audio[0]["start_time"]) - float(info["format"]["start_time"])
     if abs(offset) > MAX_OFFSET_SECONDS:
         raise _KeepOriginal(f"its audio starts {offset:.2f}s into the video")
-    return MUXERS[codec]
+    return audio[0]["index"]
 
 
-def _copy_audio(path: str, dest: str, muxer: str, ffmpeg: str) -> None:
+def _copy_audio(path: str, dest: BinaryIO, index: int, ffmpeg: str) -> None:
     proc = subprocess.run(
         [
-            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", f"file:{path}", "-map", "0:a:0", "-c:a", "copy",
-            "-map_metadata", "-1", "-map_chapters", "-1", "-f", muxer, f"file:{dest}",
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "level+warning", "-y",
+            "-i", f"file:{path}", "-map", f"0:{index}", "-c:a", "copy",
+            "-map_metadata", "-1", "-map_chapters", "-1",
+            # m4a. Not "-": ffmpeg can't seek that, and m4a needs seeking
+            "-f", "ipod", "file:/dev/stdout",
         ],
-        stdin=subprocess.DEVNULL, capture_output=True,
+        stdin=subprocess.DEVNULL, stdout=dest, stderr=subprocess.PIPE,
     )
-    # ffmpeg exits 0 on some damaged inputs, so any reported error counts
-    if proc.returncode != 0 or proc.stderr.strip():
-        lines = proc.stderr.decode(errors="replace").strip().splitlines()
-        raise _KeepOriginal(f"ffmpeg failed: {lines[-1] if lines else proc.returncode}")
-    if os.path.getsize(dest) > MAX_SIZE_RATIO * os.path.getsize(path):
-        raise _KeepOriginal("the audio track alone isn't much smaller")
-
-
-@contextmanager
-def _exit_cleanly_when_killed() -> Iterator[None]:
-    """Let cleanup run if the terminal closes or a timeout kills us mid-copy."""
-    previous = {}
-    if threading.current_thread() is threading.main_thread():
-        for name in ("SIGTERM", "SIGHUP"):
-            signum = getattr(signal, name, None)  # no SIGHUP on Windows
-            # Leave other handlers alone, including nohup's "ignore"
-            if signum and signal.getsignal(signum) == signal.SIG_DFL:
-                previous[signum] = signal.signal(signum, lambda n, frame: sys.exit(128 + n))
-    try:
-        yield
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
+    # ffmpeg exits 0 on some damaged inputs, so any reported error counts. So does
+    # its "Non-monotonic DTS" warning: a video with a piece cut out of the middle,
+    # where copying would keep part of that piece and shift later timestamps.
+    problems = [
+        line for line in proc.stderr.decode(errors="replace").splitlines()
+        if "[error]" in line or "[fatal]" in line or "monoton" in line
+    ]
+    if proc.returncode != 0 or problems:
+        raise _KeepOriginal(f"ffmpeg: {problems[-1] if problems else proc.returncode}")
 
 
 @contextmanager
@@ -120,8 +108,8 @@ def audio_track(
 ) -> Iterator[BinaryIO | None]:
     """Yield an open copy of a video's audio track, or None to upload ``path`` itself.
 
-    The copy is readable only by the user. Its name is removed as soon as it
-    is open, so nothing is left behind even if the process is later killed.
+    The copy never has a name on disk, so nothing is left behind however the
+    process ends.
     """
     log = log or (lambda message: None)
     # Probing a pipe such as /dev/stdin would swallow its data
@@ -130,26 +118,30 @@ def audio_track(
         return
 
     name = Path(path).name
+    before = os.path.getsize(path)
     copy: BinaryIO | None = None
-    tmp: str | None = None
     try:
         try:
+            if before < MIN_VIDEO_BYTES:
+                raise _KeepOriginal("it is already small")
+            if os.name != "posix":  # no /dev/stdout
+                raise _KeepOriginal("sending only the audio needs macOS or Linux")
             ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
             if not ffmpeg or not ffprobe:
                 raise _KeepOriginal("install ffmpeg to send only the audio of videos")
-            muxer = _muxer_for(path, ffprobe)
-            if muxer:
-                with _exit_cleanly_when_killed():
-                    try:
-                        fd, tmp = tempfile.mkstemp(prefix="transcribe-")  # mode 0600
-                        os.close(fd)
-                        _copy_audio(path, tmp, muxer, ffmpeg)
-                        copy = open(tmp, "rb")
-                    finally:
-                        if tmp:
-                            with suppress(OSError):  # Windows can't delete an open file
-                                os.unlink(tmp)
-                before, after = os.path.getsize(path), os.fstat(copy.fileno()).st_size
+            index = _pick_track(path, ffprobe)
+            if index is not None:
+                track = tempfile.TemporaryFile()
+                try:
+                    _copy_audio(path, track, index, ffmpeg)
+                    after = track.seek(0, os.SEEK_END)
+                    track.seek(0)
+                    if not 0 < after <= MAX_SIZE_RATIO * before:
+                        raise _KeepOriginal("the audio track alone isn't much smaller")
+                    copy = track
+                finally:
+                    if copy is None:
+                        track.close()
                 log(
                     f"Uploading only the audio track of {name}: {after / 1e6:.1f} MB "
                     f"instead of {before / 1e6:.1f} MB ({1 - after / before:.0%} smaller)"
@@ -161,6 +153,3 @@ def audio_track(
     finally:
         if copy:
             copy.close()
-        if tmp:  # still there on Windows
-            with suppress(OSError):
-                os.unlink(tmp)
