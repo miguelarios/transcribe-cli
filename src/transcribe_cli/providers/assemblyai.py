@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import os
 import time
+from importlib.util import find_spec
 from pathlib import Path
-
-import assemblyai as aai
 
 from transcribe_cli.base import Segment, TranscriptionProvider, TranscriptionResult
 from transcribe_cli.providers import register
@@ -25,6 +24,18 @@ DEFAULT_REDACT_POLICIES = [
     "credit_card_expiration",
     "date_of_birth",
 ]
+
+
+class _LazySDK:
+    """Import the assemblyai SDK on first use; it is slow to load."""
+
+    def __getattr__(self, name):
+        import assemblyai
+
+        return getattr(assemblyai, name)
+
+
+aai = _LazySDK()
 
 
 @register
@@ -117,20 +128,9 @@ class AssemblyAIProvider(TranscriptionProvider):
 
         if summarize:
             config_kwargs["summarization"] = True
-            summary_model_map = {
-                "informative": aai.SummarizationModel.informative,
-                "conversational": aai.SummarizationModel.conversational,
-                "catchy": aai.SummarizationModel.catchy,
-            }
-            summary_type_map = {
-                "bullets": aai.SummarizationType.bullets,
-                "bullets_verbose": aai.SummarizationType.bullets_verbose,
-                "gist": aai.SummarizationType.gist,
-                "headline": aai.SummarizationType.headline,
-                "paragraph": aai.SummarizationType.paragraph,
-            }
-            config_kwargs["summary_model"] = summary_model_map[summary_model]
-            config_kwargs["summary_type"] = summary_type_map[summary_type]
+            # Plain strings equal the SDK's enum values and don't need the SDK
+            config_kwargs["summary_model"] = summary_model
+            config_kwargs["summary_type"] = summary_type
 
         if prompt:
             config_kwargs["prompt"] = prompt
@@ -303,6 +303,10 @@ class AssemblyAIProvider(TranscriptionProvider):
             return True
         except ImportError:
             return False
+
+    @classmethod
+    def is_installed(cls) -> bool:
+        return find_spec("assemblyai") is not None
 
     @classmethod
     def required_extras(cls) -> str:

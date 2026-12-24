@@ -203,6 +203,11 @@ class TranscriptionProvider(ABC):
         return True
 
     @classmethod
+    def is_installed(cls) -> bool:
+        """Like is_available(), but may skip importing (and so testing) slow dependencies."""
+        return cls.is_available()
+
+    @classmethod
     def required_extras(cls) -> str:
         """pip extras name needed to install this provider."""
         return ""
