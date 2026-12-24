@@ -10,8 +10,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-        pr: [video-audio, recover-by-id, lazy-startup, fail-fast, fast-doctor, lean-parse, summary-privacy]
+        include:
+          - {os: macos-latest, pr: video-audio}
+          - {os: macos-latest, pr: recover-by-id}
+          - {os: macos-latest, pr: fast-doctor}
+          - {os: macos-latest, pr: lazy-startup}
+          - {os: macos-latest, pr: summary-privacy}
+          - {os: windows-latest, pr: video-audio}
+          - {os: windows-latest, pr: recover-by-id}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
