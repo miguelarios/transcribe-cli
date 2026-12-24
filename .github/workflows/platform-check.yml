@@ -12,12 +12,6 @@ jobs:
       matrix:
         include:
           - {os: macos-latest, pr: video-audio}
-          - {os: macos-latest, pr: recover-by-id}
-          - {os: macos-latest, pr: fast-doctor}
-          - {os: macos-latest, pr: lazy-startup}
-          - {os: macos-latest, pr: summary-privacy}
-          - {os: windows-latest, pr: video-audio}
-          - {os: windows-latest, pr: recover-by-id}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -29,3 +23,31 @@ jobs:
       - if: matrix.pr == 'video-audio' && runner.os == 'macOS'
         run: brew install ffmpeg && ffmpeg -version | head -1
       - run: uv run --extra dev pytest tests/ -q -rs
+      - if: always()
+        run: |
+          cat > /tmp/diag.py <<'EOF'
+          import subprocess, struct, tempfile
+          from transcribe_cli import video
+          video.MIN_VIDEO_BYTES = 0
+          def pcm(p):
+              d = subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-i",p,"-map","0:a:0","-f","s16le","-"],capture_output=True,check=True).stdout
+              return struct.unpack(f"<{len(d)//2}h", d)
+          d = tempfile.mkdtemp()
+          for ext in ("mkv","mp4"):
+              src = f"{d}/a.{ext}"
+              # noise-free sweep, so a shift can be located without ambiguity
+              subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","lavfi","-i","testsrc2=size=640x360:rate=25:duration=5","-f","lavfi","-i","aevalsrc=0.5*sin(2*PI*(200*t+300*t*t)):d=4:s=44100","-c:v","mpeg4","-c:a","aac",src],check=True)
+              with video.audio_track(src, print) as t:
+                  open(d+"/sent","wb").write(t.read())
+              for f in (src, d+"/sent"):
+                  print(subprocess.run(["ffprobe","-v","error","-select_streams","a","-show_entries","stream=start_time,duration,initial_padding:format=start_time,duration:packet=pts_time,duration_time,side_data_list","-read_intervals","%+#3","-of","compact",f],capture_output=True,text=True).stdout)
+              a, b = pcm(src), pcm(d+"/sent")
+              def err(s):
+                  r = range(40000, 60000, 7)
+                  return sum(abs(a[i]-b[i+s]) for i in r)/len(r)
+              best = min(range(-3000,3001), key=err)
+              n = min(len(a), len(b)-best)
+              diffs = [i for i in range(max(0,-best), n) if a[i]!=b[i+best]]
+              print(ext, "samples", len(a), len(b), "shift", best, "err", err(best), "err0", err(0), "differing", len(diffs), diffs[:3], diffs[-3:])
+          EOF
+          uv run --extra dev python /tmp/diag.py
