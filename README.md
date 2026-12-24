@@ -86,9 +86,12 @@ transcribe ~/Recordings/checkup/ --dry-run
 - `--order name` (default) sorts by file name, numbers compared as numbers.
   `--order time` uses the recording time stored in the file (m4a/mp4/mov/mp3),
   else the file's modified time. `--order given` keeps your order.
-- Formats can be mixed (m4a, mp3, wav, ogg, flac, video files with audio, ...).
-  Each one is converted to 16 kHz mono (stereo with `--multichannel`) before
-  joining.
+- Files that already match (same codec, sample rate and channel count, like a
+  batch of phone recordings) are joined as-is, without re-encoding: fast, and
+  the upload stays the size of the originals.
+- Formats can also be mixed (m4a, mp3, wav, ogg, flac, video files with audio,
+  ...). Then each one is converted to 16 kHz mono (stereo with `--multichannel`)
+  FLAC before joining.
 - The merged file lives in a private temporary folder and is deleted as soon as
   the transcription finishes, fails, or is interrupted. Your originals are never
   changed.

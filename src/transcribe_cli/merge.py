@@ -1,8 +1,9 @@
 """Combine several audio files into one with ffmpeg, so they transcribe as one job.
 
 Inputs can be files, folders (audio/video files directly inside them) or glob
-patterns. They are ordered, probed with ffprobe, decoded and re-encoded into a
-single FLAC file in a private temporary folder that is removed when the
+patterns. They are ordered and probed with ffprobe. Files that match are joined with
+stream copy; otherwise they are re-encoded into a single FLAC file. Either way
+the result sits in a private temporary folder that is removed when the
 ``merged_audio`` context manager exits, whether the job succeeds, fails or is
 interrupted.
 """
@@ -50,6 +51,10 @@ class AudioInput:
     path: Path
     duration: float | None = None
     created: datetime | None = None
+    codec: str | None = None
+    sample_rate: int | None = None
+    channels: int | None = None
+    audio_only: bool = False
 
 
 @dataclass
@@ -156,10 +161,15 @@ def probe(path: Path, ffprobe: str) -> AudioInput:
         or tags.get("creation_time")
         or stream_tags.get("creation_time")
     )
+    a = streams[0]
     return AudioInput(
         path=path,
         duration=float(duration) if duration else None,
         created=created,
+        codec=a.get("codec_name"),
+        sample_rate=int(a["sample_rate"]) if a.get("sample_rate") else None,
+        channels=a.get("channels"),
+        audio_only=len(info.get("streams", [])) == 1,
     )
 
 
@@ -202,6 +212,49 @@ def sources_for(items: list[AudioInput]) -> list[MergedSource]:
     return out
 
 
+# Codecs whose packets can be joined as-is, and the container to put them in.
+COPY_CONTAINERS = {
+    "aac": ".m4a", "alac": ".m4a", "mp3": ".mp3", "flac": ".flac", "pcm_s16le": ".wav",
+}
+
+
+def copy_extension(items: list[AudioInput]) -> str | None:
+    """Container extension if the inputs can be joined without re-encoding.
+
+    Only when every file has the same codec, sample rate and channel count and
+    holds nothing but that one audio track. Mixing sample rates under stream
+    copy gives a file with the wrong duration, so anything else is re-encoded.
+    """
+    if not items or not all(i.audio_only for i in items):
+        return None
+    first = items[0]
+    if first.codec not in COPY_CONTAINERS or not first.sample_rate or not first.channels:
+        return None
+    if any((i.codec, i.sample_rate, i.channels) != (first.codec, first.sample_rate, first.channels)
+           for i in items):
+        return None
+    return COPY_CONTAINERS[first.codec]
+
+
+def _concat_copy(items: list[AudioInput], dest: Path, ffmpeg: str) -> None:
+    """Join matching files packet by packet (no decode, no re-encode)."""
+    listing = dest.parent / "inputs.txt"
+    lines = []
+    for item in items:
+        escaped = str(item.path.resolve()).replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    cmd = [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "concat", "-safe", "0", "-i", str(listing),
+        "-map", "0:a:0", "-vn", "-c", "copy", str(dest),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raise MergeError(f"ffmpeg couldn't join the files: {detail}")
+
+
 def _concat(items: list[AudioInput], dest: Path, ffmpeg: str, channels: int) -> None:
     layout = "mono" if channels == 1 else "stereo"
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
@@ -225,13 +278,24 @@ def _concat(items: list[AudioInput], dest: Path, ffmpeg: str, channels: int) -> 
 
 @contextmanager
 def merged_audio(
-    items: list[AudioInput], *, ffmpeg: str, channels: int = 1,
+    items: list[AudioInput], *, ffmpeg: str, channels: int = 1, copy: bool = True,
 ) -> Iterator[Path]:
-    """Yield the path of a merged FLAC file; delete it (and its folder) on exit."""
+    """Yield the path of the merged audio; delete it (and its folder) on exit.
+
+    Files that already match (same codec, sample rate and channels, like a
+    batch of phone recordings) are joined with stream copy, which is faster
+    and keeps the upload at the size of the originals. Anything else is
+    converted to 16 kHz FLAC first. Pass copy=False to always convert.
+    """
     tmp_dir = Path(tempfile.mkdtemp(prefix="transcribe-merge-"))  # mode 0700
     try:
-        dest = tmp_dir / "merged.flac"
-        _concat(items, dest, ffmpeg, channels)
+        ext = copy_extension(items) if copy else None
+        if ext:
+            dest = tmp_dir / f"merged{ext}"
+            _concat_copy(items, dest, ffmpeg)
+        else:
+            dest = tmp_dir / "merged.flac"
+            _concat(items, dest, ffmpeg, channels)
         yield dest
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
