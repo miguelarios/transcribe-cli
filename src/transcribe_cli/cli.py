@@ -183,11 +183,11 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 # Speaker/Diarization
 @click.option("--speaker-labels", is_flag=True, default=False, show_default=True,
               help="Enable speaker diarization. [API: speaker_labels]")
-@click.option("--speakers-expected", type=int, default=None,
+@click.option("--speakers-expected", type=click.IntRange(min=1), default=None,
               help="Exact number of speakers. [API: speakers_expected]")
-@click.option("--min-speakers", type=int, default=None,
+@click.option("--min-speakers", type=click.IntRange(min=1), default=None,
               help="Min speakers (use with --max-speakers). [API: speaker_options.min_speakers_expected]")
-@click.option("--max-speakers", type=int, default=None,
+@click.option("--max-speakers", type=click.IntRange(min=1), default=None,
               help="Max speakers (use with --min-speakers). [API: speaker_options.max_speakers_expected]")
 @click.option("--speaker-id-type", type=click.Choice(["role", "name"]), default=None,
               help="Speaker identification mode. [API: speech_understanding.speaker_identification.speaker_type]")
@@ -347,6 +347,13 @@ def cli(
         raise click.UsageError(
             "Must specify both --min-speakers and --max-speakers together."
         )
+
+    # The API documents both as needing punctuation, and would only say so
+    # after the whole upload
+    if no_punctuate:
+        for flag, used in (("--speaker-labels", speaker_labels), ("--sentiment", sentiment)):
+            if used:
+                raise click.UsageError(f"{flag} needs punctuation. Drop --no-punctuate.")
 
     # Validate channel-names for multichannel-only mode (no speaker diarization)
     if multichannel and not speaker_labels and not speakers_expected:

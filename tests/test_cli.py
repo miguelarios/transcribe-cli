@@ -196,3 +196,26 @@ def test_min_without_max_errors(runner):
         ])
         assert result.exit_code != 0
         assert "both" in result.output.lower()
+
+
+@pytest.mark.parametrize("flags, message", [
+    (["--speaker-labels", "--no-punctuate"], "--speaker-labels needs punctuation"),
+    (["--sentiment", "--no-punctuate"], "--sentiment needs punctuation"),
+    (["--speaker-labels", "--speakers-expected", "-3"], "--speakers-expected"),
+    (["--speaker-labels", "--min-speakers", "0", "--max-speakers", "2"], "--min-speakers"),
+])
+def test_option_mistakes_are_reported_before_upload(runner, tmp_path, flags, message):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+    with patch("transcribe_cli.providers.get_provider") as get_provider:
+        result = runner.invoke(cli, [str(audio), "--api-key", "k", *flags])
+    assert result.exit_code == 2
+    assert message in result.output
+    get_provider.assert_not_called()
+
+
+def test_no_punctuate_alone_is_fine(runner, tmp_path):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake")
+    result = runner.invoke(cli, [str(audio), "--dry-run", "--no-punctuate"])
+    assert result.exit_code == 0
