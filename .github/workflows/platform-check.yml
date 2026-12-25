@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: macos-latest, pr: video-audio}
+          - {os: ubuntu-latest, pr: video-audio}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -20,8 +20,8 @@ jobs:
           ref: claude/project-thread-fousa1-${{ matrix.pr }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
-      - if: matrix.pr == 'video-audio' && runner.os == 'macOS'
-        run: brew install ffmpeg && ffmpeg -version | head -1
+      - run: /home/linuxbrew/.linuxbrew/bin/brew install ffmpeg && echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - run: ffmpeg -version | head -1
       - run: uv run --extra dev pytest tests/ -q -rs
       - if: always()
         run: |
