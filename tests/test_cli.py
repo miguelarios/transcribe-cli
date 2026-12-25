@@ -206,14 +206,16 @@ def test_prompt_with_keyterms_errors(runner, tmp_path):
     assert "can't be used together" in result.output
 
 
-def test_summarize_with_new_model_errors(runner, tmp_path):
+def test_summarize_works_with_new_model_options(runner, tmp_path):
     audio = tmp_path / "audio.mp3"
     audio.write_bytes(b"fake")
     result = runner.invoke(cli, [
-        str(audio), "--dry-run", "--summarize", "--speech-model", "assemblyai-stt-3-7",
+        str(audio), "--dry-run", "--summarize", "--remove-audio-tags",
+        "--speech-model", "assemblyai-stt-3-7",
     ])
-    assert result.exit_code != 0
-    assert "universal-2" in result.output
+    assert result.exit_code == 0
+    request = json.loads(result.output)["config"]["speech_understanding"]["request"]
+    assert request == {"summarization": {"summary_type": "bullets"}}
 
 
 def test_dry_run_shows_model_options(runner, tmp_path):
@@ -249,13 +251,11 @@ def test_ndjson_errors_emit_json(runner, tmp_path):
     assert json.loads(result.output) == {"error": "boom"}
 
 
-@pytest.mark.parametrize("extra", [
-    ["--speech-model", "universal-2", "--temperature", "0.2"],
-    ["--summarize", "--remove-audio-tags"],
-])
+@pytest.mark.parametrize("extra", [["--temperature", "0.2"], ["--remove-audio-tags"]])
 def test_new_model_flags_refused_on_universal_2_only(runner, tmp_path, extra):
     audio = tmp_path / "audio.mp3"
     audio.write_bytes(b"fake")
-    result = runner.invoke(cli, [str(audio), "--dry-run", *extra])
+    result = runner.invoke(cli, [
+        str(audio), "--dry-run", "--speech-model", "universal-2", *extra])
     assert result.exit_code != 0
     assert "universal-2" in result.output

@@ -204,22 +204,23 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 @click.option("--topics", is_flag=True, default=False, show_default=True,
               help="IAB topic detection. [API: iab_categories]")
 @click.option("--auto-chapters", is_flag=True, default=False, show_default=True,
-              help="Generate chapters with headlines. [API: auto_chapters]")
+              help="Generate chapters with headlines. [API: speech_understanding.summarization]")
 @click.option("--summarize", is_flag=True, default=False, show_default=True,
-              help="Generate transcript summary. [API: summarization]")
+              help="Generate a summary of each topic. [API: speech_understanding.summarization]")
 @click.option("--summary-model",
               type=click.Choice(["informative", "conversational", "catchy"]),
-              default="informative", show_default=True,
-              help="Summary model (use with --summarize). [API: summary_model]")
+              default="informative",
+              help="No effect: AssemblyAI retired it. Kept so existing commands still run.")
 @click.option("--summary-type",
               type=click.Choice(["bullets", "bullets_verbose", "gist", "headline", "paragraph"]),
               default="bullets", show_default=True,
-              help="Summary format (use with --summarize). [API: summary_type]")
+              help="Summary format (use with --summarize). bullets_verbose is now the "
+                   "same as paragraph; gist and headline give one headline per topic.")
 @click.option("--content-safety", is_flag=True, default=False, show_default=True,
               help="Enable content moderation. [API: content_safety]")
 # Language
 @click.option("--language", default=None,
-              help="Language code (e.g., 'en_us'). Default: en_us. [API: language_code]")
+              help="Language code (e.g., 'en_us'). Default: detected automatically. [API: language_code]")
 @click.option("--language-detection", is_flag=True, default=False, show_default=True,
               help="Auto-detect language. [API: language_detection]")
 # Advanced
@@ -250,7 +251,7 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 @click.option("--speech-model", "speech_models", multiple=True,
               help="Speech model(s) in priority order (repeatable). Default: "
                    "assemblyai-stt-3-7 with universal-2 fallback for languages "
-                   "it doesn't cover; universal-2 alone with --summarize/--auto-chapters. "
+                   "it doesn't cover. "
                    "[API: speech_models]")
 @click.option("--temperature", type=click.FloatRange(0.0, 1.0), default=None,
               help="Decoding temperature 0.0-1.0 (newer models only). [API: temperature]")
@@ -377,25 +378,13 @@ def cli(
             "Put the terms in your --prompt instead, or drop --prompt."
         )
 
-    # Summarization and auto chapters only work on universal-2. On newer
-    # models the job hangs and ends in a generic 500, so refuse up front.
-    if (summarize or auto_chapters) and speech_models and list(speech_models) != ["universal-2"]:
-        raise click.UsageError(
-            "--summarize and --auto-chapters only work with --speech-model universal-2. "
-            "Drop --speech-model to use it automatically."
-        )
-
     # temperature and remove_audio_tags don't exist on universal-2. Refuse
     # them when it is the only model that can run, instead of letting the
     # API drop them silently.
     if (temperature is not None or remove_audio_tags):
-        resolved = list(speech_models) if speech_models else (
-            ["universal-2"] if (summarize or auto_chapters) else None
-        )
-        if resolved == ["universal-2"]:
+        if list(speech_models) == ["universal-2"]:
             raise click.UsageError(
-                "--temperature and --remove-audio-tags aren't supported on universal-2"
-                + (" (used for --summarize/--auto-chapters)." if not speech_models else ".")
+                "--temperature and --remove-audio-tags aren't supported on universal-2."
             )
 
     # Validate channel-names for multichannel-only mode (no speaker diarization)

@@ -36,10 +36,18 @@ DEFAULT_REDACT_POLICIES = [
 # https://www.assemblyai.com/docs/getting-started/model-versions-and-deprecations
 DEFAULT_SPEECH_MODELS = ["assemblyai-stt-3-7", "universal-2"]
 
-# Summarization and auto chapters are only supported on universal-2. On the
-# newer models the job hangs and ends in a generic 500, so route these
-# requests to universal-2 when the user hasn't picked a model.
-LEGACY_ONLY_MODELS = ["universal-2"]
+# --summarize and --auto-chapters both use Summarization under Speech
+# Understanding. AssemblyAI retired the summarization, summary_model and
+# auto_chapters parameters on 2026-10-20; requests using them are rejected.
+# The new feature has two formats, so map the retired ones as its guide says.
+# https://www.assemblyai.com/docs/speech-understanding/migration-guides/summarization
+SUMMARY_TYPES = {
+    "bullets": "bullets",
+    "bullets_verbose": "paragraph",
+    "paragraph": "paragraph",
+    "gist": "bullets",
+    "headline": "bullets",
+}
 
 MEDICAL_DOMAIN = "medical-v1"
 
@@ -80,7 +88,6 @@ class AssemblyAIProvider(TranscriptionProvider):
         topics: bool = False,
         auto_chapters: bool = False,
         summarize: bool = False,
-        summary_model: str = "informative",
         summary_type: str = "bullets",
         content_safety: bool = False,
         multichannel: bool = False,
@@ -109,7 +116,6 @@ class AssemblyAIProvider(TranscriptionProvider):
             "sentiment_analysis": sentiment,
             "entity_detection": entities,
             "iab_categories": topics,
-            "auto_chapters": auto_chapters,
             "content_safety": content_safety,
             "multichannel": multichannel,
             "redact_pii": redact_pii,
@@ -117,13 +123,15 @@ class AssemblyAIProvider(TranscriptionProvider):
             "disfluencies": disfluencies,
             "punctuate": punctuate,
             "format_text": format_text,
-            "language_detection": language_detection,
         }
+
+        # Detection is the API's default without a language. Sending false
+        # without one is an error, so only ever send true.
+        if language_detection:
+            config_kwargs["language_detection"] = True
 
         if speech_models:
             config_kwargs["speech_models"] = list(speech_models)
-        elif summarize or auto_chapters:
-            config_kwargs["speech_models"] = list(LEGACY_ONLY_MODELS)
         else:
             config_kwargs["speech_models"] = list(DEFAULT_SPEECH_MODELS)
 
@@ -152,43 +160,68 @@ class AssemblyAIProvider(TranscriptionProvider):
                 max_speakers_expected=max_speakers,
             )
 
-        if summarize:
-            config_kwargs["summarization"] = True
-            summary_model_map = {
-                "informative": aai.SummarizationModel.informative,
-                "conversational": aai.SummarizationModel.conversational,
-                "catchy": aai.SummarizationModel.catchy,
-            }
-            summary_type_map = {
-                "bullets": aai.SummarizationType.bullets,
-                "bullets_verbose": aai.SummarizationType.bullets_verbose,
-                "gist": aai.SummarizationType.gist,
-                "headline": aai.SummarizationType.headline,
-                "paragraph": aai.SummarizationType.paragraph,
-            }
-            config_kwargs["summary_model"] = summary_model_map[summary_model]
-            config_kwargs["summary_type"] = summary_type_map[summary_type]
-
         if prompt:
             config_kwargs["prompt"] = prompt
 
         if keyterms:
             config_kwargs["keyterms_prompt"] = keyterms
 
-        # Speech understanding: speaker identification.
-        # The API shape requires a "request" wrapper and speaker_labels enabled.
+        # Speech understanding: the API shape requires a "request" wrapper.
+        # Speaker identification also needs speaker_labels enabled.
+        understanding: dict = {}
         if speaker_id_type and speaker_names:
             config_kwargs["speaker_labels"] = True
-            config_kwargs["speech_understanding"] = {
-                "request": {
-                    "speaker_identification": {
-                        "speaker_type": speaker_id_type,
-                        "known_values": speaker_names,
-                    }
-                }
+            understanding["speaker_identification"] = {
+                "speaker_type": speaker_id_type,
+                "known_values": speaker_names,
             }
+        if summarize or auto_chapters:
+            understanding["summarization"] = {
+                "summary_type": SUMMARY_TYPES[summary_type] if summarize else "paragraph"
+            }
+        if understanding:
+            config_kwargs["speech_understanding"] = {"request": understanding}
 
         return config_kwargs
+
+    @staticmethod
+    def _summary_metadata(
+        transcript, summarize: bool, auto_chapters: bool, summary_type: str
+    ) -> dict:
+        """Read the per-topic summaries into the "summary" and "chapters" metadata."""
+        understanding = transcript.speech_understanding
+        response = understanding.response if understanding else None
+        result = response.summarization if response else None
+        if not result or result.status != "success":
+            # The transcript itself is fine and paid for, so report instead of failing
+            return {"summary_error": f"AssemblyAI returned no summary (status: "
+                                     f"{result.status if result else 'missing'})"}
+
+        sections = []
+        for section in result.summary or []:
+            text = "\n".join(f"- {b}" for b in section.bullets or []) or section.text or ""
+            sections.append((section, section.headline or "", text))
+
+        meta: dict = {}
+        if summarize:
+            if summary_type in ("gist", "headline"):
+                meta["summary"] = "\n".join(headline or text for _, headline, text in sections)
+            else:
+                meta["summary"] = "\n\n".join(
+                    f"{headline}\n{text}".strip() for _, headline, text in sections
+                )
+        if auto_chapters:
+            meta["chapters"] = [
+                {
+                    "headline": headline,
+                    "summary": text,
+                    "gist": headline,
+                    "start": section.start,
+                    "end": section.end,
+                }
+                for section, headline, text in sections
+            ]
+        return meta
 
     _POLL_INTERVAL_SECONDS = 3.0
 
@@ -238,9 +271,9 @@ class AssemblyAIProvider(TranscriptionProvider):
         sentiment = config_kwargs["sentiment_analysis"]
         entities = config_kwargs["entity_detection"]
         topics = config_kwargs["iab_categories"]
-        auto_chapters = config_kwargs["auto_chapters"]
+        auto_chapters = options.get("auto_chapters", False)
         content_safety = config_kwargs["content_safety"]
-        summarize = config_kwargs.get("summarization", False)
+        summarize = options.get("summarize", False)
 
         config = aai.TranscriptionConfig(**config_kwargs)
         transcriber = aai.Transcriber()
@@ -315,25 +348,16 @@ class AssemblyAIProvider(TranscriptionProvider):
                 {"text": e.text, "type": e.entity_type.value, "start": e.start, "end": e.end}
                 for e in transcript.entities
             ]
-        if auto_chapters and transcript.chapters:
-            meta["chapters"] = [
-                {
-                    "headline": c.headline,
-                    "summary": c.summary,
-                    "gist": c.gist,
-                    "start": c.start,
-                    "end": c.end,
-                }
-                for c in transcript.chapters
-            ]
+        if summarize or auto_chapters:
+            meta.update(self._summary_metadata(
+                transcript, summarize, auto_chapters, options.get("summary_type", "bullets")
+            ))
         if topics and transcript.iab_categories:
             if hasattr(transcript.iab_categories, "summary") and transcript.iab_categories.summary:
                 meta["topics"] = {
                     topic: relevance
                     for topic, relevance in transcript.iab_categories.summary.items()
                 }
-        if summarize and transcript.summary:
-            meta["summary"] = transcript.summary
         if content_safety and hasattr(transcript, "content_safety") and transcript.content_safety:
             meta["content_safety"] = transcript.content_safety
 

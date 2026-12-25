@@ -293,10 +293,87 @@ def test_explicit_speech_models_pass_through():
     assert cfg["speech_models"] == ["universal-2"]
 
 
-@pytest.mark.parametrize("flag", ["summarize", "auto_chapters"])
-def test_legacy_features_route_to_universal_2(flag):
-    cfg = AssemblyAIProvider.build_config_kwargs(**{flag: True})
-    assert cfg["speech_models"] == ["universal-2"]
+def _sent_request(**options):
+    """What the real SDK would post, given CLI options."""
+    import assemblyai as aai
+
+    config = aai.TranscriptionConfig(**AssemblyAIProvider.build_config_kwargs(**options))
+    return aai.types.TranscriptRequest(
+        audio_url="https://example.com/a", **config.raw.dict(exclude_none=True)
+    ).dict(exclude_none=True)
+
+
+@pytest.mark.parametrize("options, summary_type", [
+    ({"summarize": True}, "bullets"),
+    ({"summarize": True, "summary_type": "bullets_verbose"}, "paragraph"),
+    ({"summarize": True, "summary_type": "gist", "auto_chapters": True}, "bullets"),
+    ({"auto_chapters": True}, "paragraph"),
+])
+def test_summaries_avoid_the_retired_parameters(options, summary_type):
+    sent = _sent_request(**options)
+    assert sent["speech_understanding"]["request"] == {
+        "summarization": {"summary_type": summary_type}
+    }
+    assert not {"summarization", "summary_model", "summary_type", "auto_chapters"} & set(sent)
+
+
+def test_summary_and_speaker_names_are_sent_together():
+    sent = _sent_request(summarize=True, speaker_id_type="name", speaker_names=["Ann"])
+    assert set(sent["speech_understanding"]["request"]) == {
+        "summarization", "speaker_identification"
+    }
+
+
+@pytest.mark.parametrize("options, expected", [
+    ({}, None), ({"language": "es"}, None), ({"language_detection": True}, True),
+])
+def test_language_detection_is_never_sent_as_false(options, expected):
+    assert _sent_request(**options).get("language_detection") is expected
+
+
+SECTIONS = [
+    {"start": 240, "end": 37100, "headline": "Smoke", "text": "Smoke spreads."},
+    {"start": 39100, "end": 60670, "headline": "Weather", "bullets": ["Dry", "Windy"]},
+]
+
+
+def _understanding(status="success", summary=SECTIONS):
+    import assemblyai as aai
+
+    return aai.types.SpeechUnderstandingResponse.parse_obj(
+        {"response": {"summarization": {"status": status, "summary": summary}}}
+    )
+
+
+@pytest.mark.parametrize("summary_type, expected", [
+    ("bullets", "Smoke\nSmoke spreads.\n\nWeather\n- Dry\n- Windy"),
+    ("headline", "Smoke\nWeather"),
+])
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_summary_and_chapters_are_read_from_the_response(mock_aai, summary_type, expected):
+    transcript = _mock_transcript()
+    transcript.speech_understanding = _understanding()
+    mock_aai.Transcriber.return_value.transcribe.return_value = transcript
+    meta = AssemblyAIProvider(api_key="k").transcribe(
+        "a.mp3", summarize=True, auto_chapters=True, summary_type=summary_type
+    ).metadata
+    assert meta["summary"] == expected
+    assert meta["chapters"][1] == {
+        "headline": "Weather", "summary": "- Dry\n- Windy", "gist": "Weather",
+        "start": 39100, "end": 60670,
+    }
+
+
+@pytest.mark.parametrize("understanding", [None, _understanding("error", None)])
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_failed_summary_keeps_the_transcript(mock_aai, understanding):
+    transcript = _mock_transcript()
+    transcript.speech_understanding = understanding
+    mock_aai.Transcriber.return_value.transcribe.return_value = transcript
+    result = AssemblyAIProvider(api_key="k").transcribe("a.mp3", summarize=True)
+    assert result.text
+    assert "summary" not in result.metadata
+    assert "no summary" in result.metadata["summary_error"]
 
 
 def test_new_model_options():

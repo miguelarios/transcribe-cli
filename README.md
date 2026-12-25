@@ -80,7 +80,6 @@ Run `transcribe -h` for the full list. Key options:
 ### Model
 - `--speech-model NAME` — Speech model(s) in priority order (repeatable). Defaults to
   `assemblyai-stt-3-7` (32 languages) with `universal-2` as fallback for everything else.
-  `--summarize` and `--auto-chapters` use `universal-2` automatically, since newer models don't support them.
 - `--temperature 0.0-1.0` — Decoding temperature (newer models only)
 - `--medical` — Medical Mode for clinical vocabulary (EN, ES, DE, FR)
 - `--remove-audio-tags` — Strip `[laughter]`, `[music]` and similar tags from the transcript
@@ -99,11 +98,12 @@ The model that actually ran is reported as `metadata.speech_model_used` in JSON 
 - `--sentiment` — Sentiment analysis per utterance
 - `--topics` — IAB topic detection
 - `--auto-chapters` — Generate chapters with headlines
-- `--summarize` — Generate transcript summary
+- `--summarize` — Summarize each topic (`metadata.summary` in JSON output)
+- `--summary-type [bullets|paragraph|headline]` — Summary format
 - `--content-safety` — Content moderation
 
 ### Language
-- `--language CODE` — Language code (e.g., `en_us`)
+- `--language CODE` — Language code (e.g., `en_us`); detected automatically by default
 - `--language-detection` — Auto-detect language
 
 ### Advanced
