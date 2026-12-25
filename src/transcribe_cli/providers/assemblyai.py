@@ -39,6 +39,10 @@ class AssemblyAIProvider(TranscriptionProvider):
 
     name = "assemblyai"
 
+    # Smaller files upload about as fast as the key check answers
+    _KEY_CHECK_MIN_BYTES = 1_000_000
+    _KEY_CHECK_TIMEOUT_SECONDS = 3.0
+
     def __init__(self, *, api_key: str | None = None, **kwargs):
         self.api_key = api_key or os.environ.get("ASSEMBLYAI_API_KEY")
         if not self.api_key:
@@ -46,6 +50,68 @@ class AssemblyAIProvider(TranscriptionProvider):
                 "AssemblyAI API key required. Set ASSEMBLYAI_API_KEY env var "
                 "or pass --api-key <key>"
             )
+
+    @staticmethod
+    def check_config(config_kwargs: dict) -> None:
+        """Raise ValueError if the SDK would refuse to build this request.
+
+        The SDK itself only finds out after uploading the whole file.
+        """
+        config = aai.TranscriptionConfig(**config_kwargs)
+        try:
+            aai.types.TranscriptRequest(
+                audio_url="https://example.com/audio", **config.raw.dict(exclude_none=True)
+            )
+        except ValueError as e:
+            if not hasattr(e, "errors"):
+                raise
+            problems: dict[str, list[str]] = {}
+            for error in e.errors():
+                field, *path = error["loc"]
+                value = config_kwargs.get(field)
+                if path and isinstance(value, list):
+                    value = value[path[0]]
+                allowed = error.get("ctx", {}).get("enum_values")
+                reason = (
+                    f"choose from {', '.join(v.value for v in allowed)}"
+                    if allowed else error["msg"]
+                )
+                problems.setdefault(f"{field}: {reason}", []).append(repr(value))
+            raise ValueError("; ".join(
+                f"Invalid value {', '.join(values)} for {problem}"
+                for problem, values in problems.items()
+            )) from e
+
+    def _check_before_upload(self, audio_path: str | Path, options: dict) -> None:
+        """Catch a bad option or a rejected API key before a long upload."""
+        self.check_config(self.build_config_kwargs(**options))
+
+        try:
+            if os.path.getsize(audio_path) < self._KEY_CHECK_MIN_BYTES:
+                return
+        except OSError:  # a URL, or a file the upload will report on
+            return
+
+        aai.settings.api_key = self.api_key
+        status = None
+        try:
+            # The client that uploads, so the connection is reused. No transcript
+            # is that old, so the list is empty.
+            with aai.Client.get_default().http_client.stream(
+                "GET",
+                "/v2/transcript",
+                params={"limit": 1, "created_on": "1970-01-01"},
+                timeout=self._KEY_CHECK_TIMEOUT_SECONDS,
+            ) as response:
+                status = response.status_code
+                # Reading to the end keeps the connection open. After an error,
+                # leave it unread: the upload then gets a new one, as without this.
+                if status == 200:
+                    response.read()
+        except Exception:
+            pass  # only a clear 401 counts; the upload reports any real problem
+        if status == 401:
+            raise RuntimeError("API key rejected by AssemblyAI (401)")
 
     @classmethod
     def build_config_kwargs(
@@ -192,6 +258,7 @@ class AssemblyAIProvider(TranscriptionProvider):
         timestamps: bool = True,
         **options,
     ) -> TranscriptionResult:
+        self._check_before_upload(audio_path, options)
         aai.settings.api_key = self.api_key
 
         progress_callback = options.pop("progress_callback", None)

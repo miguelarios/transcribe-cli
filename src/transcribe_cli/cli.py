@@ -183,11 +183,11 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 # Speaker/Diarization
 @click.option("--speaker-labels", is_flag=True, default=False, show_default=True,
               help="Enable speaker diarization. [API: speaker_labels]")
-@click.option("--speakers-expected", type=int, default=None,
+@click.option("--speakers-expected", type=click.IntRange(min=1), default=None,
               help="Exact number of speakers. [API: speakers_expected]")
-@click.option("--min-speakers", type=int, default=None,
+@click.option("--min-speakers", type=click.IntRange(min=1), default=None,
               help="Min speakers (use with --max-speakers). [API: speaker_options.min_speakers_expected]")
-@click.option("--max-speakers", type=int, default=None,
+@click.option("--max-speakers", type=click.IntRange(min=1), default=None,
               help="Max speakers (use with --min-speakers). [API: speaker_options.max_speakers_expected]")
 @click.option("--speaker-id-type", type=click.Choice(["role", "name"]), default=None,
               help="Speaker identification mode. [API: speech_understanding.speaker_identification.speaker_type]")
@@ -348,6 +348,13 @@ def cli(
             "Must specify both --min-speakers and --max-speakers together."
         )
 
+    # The API documents both as needing punctuation, and would only say so
+    # after the whole upload
+    if no_punctuate:
+        for flag, used in (("--speaker-labels", speaker_labels), ("--sentiment", sentiment)):
+            if used:
+                raise click.UsageError(f"{flag} needs punctuation. Drop --no-punctuate.")
+
     # Validate channel-names for multichannel-only mode (no speaker diarization)
     if multichannel and not speaker_labels and not speakers_expected:
         if channel_names and len(channel_names) != 2:
@@ -396,6 +403,15 @@ def cli(
         from transcribe_cli.providers.assemblyai import AssemblyAIProvider
 
         config = AssemblyAIProvider.build_config_kwargs(**options)
+        if redact_policies:  # the only free-form values the SDK checks
+            try:
+                AssemblyAIProvider.check_config(config)
+            except ValueError as e:
+                if output_format == "json":
+                    click.echo(json.dumps({"error": str(e)}))
+                else:
+                    click.echo(f"Error: {e}", err=True)
+                sys.exit(1)
         click.echo(json.dumps(
             {"provider": "assemblyai", "audio": audio, "config": config},
             indent=2, ensure_ascii=False, default=_jsonable,
