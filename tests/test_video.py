@@ -238,28 +238,36 @@ def _make_video(path, *codec, offset=0):
     return str(path)
 
 
-def _decoded(path):
+def _pcm(path):
     pcm = subprocess.run(
         ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path),
          "-map", "0:a:0", "-f", "s16le", "-"],
         check=True, capture_output=True,
     ).stdout
     assert pcm
-    return hashlib.md5(pcm).hexdigest()
+    return pcm
+
+
+def _decoded(path):
+    return hashlib.md5(_pcm(path)).hexdigest()
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize("filename, codec", [
-    ("a: b.mp4", ["-c:v", "mpeg4", "-c:a", "aac"]),
-    ("a.mov", ["-c:v", "mpeg4", "-c:a", "aac"]),
-    ("a.mkv", ["-c:v", "mpeg4", "-c:a", "aac"]),
+@pytest.mark.parametrize("filename, max_shift_seconds", [
+    ("a: b.mp4", 0),
+    ("a.mov", 0),
+    # Matroska rounds times to 1 ms, so newer ffmpeg can place the copy that much later
+    ("a.mkv", 0.001),
 ])
-def test_real_copy_decodes_identically(tmp_path, tmp, filename, codec):
-    source = _make_video(tmp_path / filename, *codec)
+def test_real_copy_decodes_identically(tmp_path, tmp, filename, max_shift_seconds):
+    source = _make_video(tmp_path / filename, "-c:v", "mpeg4", "-c:a", "aac")
     with audio_track(source) as track:
         assert track is not None
         (tmp_path / "sent").write_bytes(track.read())
-    assert _decoded(tmp_path / "sent") == _decoded(source)
+    sent, original = _pcm(tmp_path / "sent"), _pcm(source)
+    # Every original sample is there, unchanged, at most this much later
+    assert 0 <= sent.find(original) <= max_shift_seconds * 44100 * 2  # 16-bit mono
+    assert len(sent) - len(original) <= 2 * max_shift_seconds * 44100 * 2
     assert not list(tmp.iterdir())
 
 
