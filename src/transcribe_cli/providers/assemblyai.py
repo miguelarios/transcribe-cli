@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
+from importlib.util import find_spec
 from pathlib import Path
-
-import assemblyai as aai
 
 from transcribe_cli.base import Segment, TranscriptionProvider, TranscriptionResult
 from transcribe_cli.providers import register
+from transcribe_cli.video import audio_track
 
 # Default PII policies when --redact-pii is enabled without explicit policies.
 # The API requires redact_pii_policies whenever redact_pii is true; this set
@@ -26,6 +27,41 @@ DEFAULT_REDACT_POLICIES = [
     "date_of_birth",
 ]
 
+# Default speech models. AssemblyAI-STT-3.7 is the current recommended
+# pre-recorded model (32 languages); listing universal-2 second makes the API
+# fall back to it for the other ~67 languages instead of failing. Setting this
+# explicitly also pins behavior: requests that omit speech_models follow the
+# account's default, which AssemblyAI changes over time.
+# https://www.assemblyai.com/docs/getting-started/model-versions-and-deprecations
+DEFAULT_SPEECH_MODELS = ["assemblyai-stt-3-7", "universal-2"]
+
+# --summarize and --auto-chapters both use Summarization under Speech
+# Understanding. AssemblyAI retired the summarization, summary_model and
+# auto_chapters parameters on 2026-10-20; requests using them are rejected.
+# The new feature has two formats, so map the retired ones as its guide says.
+# https://www.assemblyai.com/docs/speech-understanding/migration-guides/summarization
+SUMMARY_TYPES = {
+    "bullets": "bullets",
+    "bullets_verbose": "paragraph",
+    "paragraph": "paragraph",
+    "gist": "bullets",
+    "headline": "bullets",
+}
+
+MEDICAL_DOMAIN = "medical-v1"
+
+
+class _LazySDK:
+    """Import the assemblyai SDK on first use; it is slow to load."""
+
+    def __getattr__(self, name):
+        import assemblyai
+
+        return getattr(assemblyai, name)
+
+
+aai = _LazySDK()
+
 
 @register
 class AssemblyAIProvider(TranscriptionProvider):
@@ -39,6 +75,10 @@ class AssemblyAIProvider(TranscriptionProvider):
 
     name = "assemblyai"
 
+    # Smaller files upload about as fast as the key check answers
+    _KEY_CHECK_MIN_BYTES = 1_000_000
+    _KEY_CHECK_TIMEOUT_SECONDS = 3.0
+
     def __init__(self, *, api_key: str | None = None, **kwargs):
         self.api_key = api_key or os.environ.get("ASSEMBLYAI_API_KEY")
         if not self.api_key:
@@ -46,6 +86,68 @@ class AssemblyAIProvider(TranscriptionProvider):
                 "AssemblyAI API key required. Set ASSEMBLYAI_API_KEY env var "
                 "or pass --api-key <key>"
             )
+
+    @staticmethod
+    def check_config(config_kwargs: dict) -> None:
+        """Raise ValueError if the SDK would refuse to build this request.
+
+        The SDK itself only finds out after uploading the whole file.
+        """
+        try:
+            config = aai.TranscriptionConfig(**config_kwargs)
+            aai.types.TranscriptRequest(
+                audio_url="https://example.com/audio", **config.raw.dict(exclude_none=True)
+            )
+        except ValueError as e:
+            if not hasattr(e, "errors"):
+                raise
+            problems: dict[str, list[str]] = {}
+            for error in e.errors():
+                field, *path = error["loc"]
+                value = config_kwargs.get(field)
+                if path and isinstance(value, list):
+                    value = value[path[0]]
+                allowed = error.get("ctx", {}).get("enum_values")
+                reason = (
+                    f"choose from {', '.join(v.value for v in allowed)}"
+                    if allowed else error["msg"]
+                )
+                problems.setdefault(f"{field}: {reason}", []).append(repr(value))
+            raise ValueError("; ".join(
+                f"Invalid value {', '.join(values)} for {problem}"
+                for problem, values in problems.items()
+            )) from e
+
+    def _check_before_upload(self, audio_path: str | Path, options: dict) -> None:
+        """Catch a bad option or a rejected API key before a long upload."""
+        self.check_config(self.build_config_kwargs(**options))
+
+        try:
+            if os.path.getsize(audio_path) < self._KEY_CHECK_MIN_BYTES:
+                return
+        except OSError:  # a URL, or a file the upload will report on
+            return
+
+        aai.settings.api_key = self.api_key
+        status = None
+        try:
+            # The client that uploads, so the connection is reused. No transcript
+            # is that old, so the list is empty.
+            with aai.Client.get_default().http_client.stream(
+                "GET",
+                "/v2/transcript",
+                params={"limit": 1, "created_on": "1970-01-01"},
+                timeout=self._KEY_CHECK_TIMEOUT_SECONDS,
+            ) as response:
+                status = response.status_code
+                # Reading to the end keeps the connection open. After an error,
+                # leave it unread: the upload then gets a new one, as without this.
+                if status == 200:
+                    response.read()
+        except Exception:
+            pass  # only a clear 401 counts; the upload reports any real problem
+        if status == 401:
+            raise RuntimeError("API key rejected by AssemblyAI (401)")
 
     @classmethod
     def build_config_kwargs(
@@ -63,7 +165,6 @@ class AssemblyAIProvider(TranscriptionProvider):
         topics: bool = False,
         auto_chapters: bool = False,
         summarize: bool = False,
-        summary_model: str = "informative",
         summary_type: str = "bullets",
         content_safety: bool = False,
         multichannel: bool = False,
@@ -76,6 +177,10 @@ class AssemblyAIProvider(TranscriptionProvider):
         punctuate: bool = True,
         format_text: bool = True,
         language_detection: bool = False,
+        speech_models: list[str] | None = None,
+        temperature: float | None = None,
+        medical: bool = False,
+        remove_audio_tags: bool = False,
         **kwargs,
     ) -> dict:
         """Resolve CLI options into AssemblyAI TranscriptionConfig kwargs.
@@ -88,7 +193,6 @@ class AssemblyAIProvider(TranscriptionProvider):
             "sentiment_analysis": sentiment,
             "entity_detection": entities,
             "iab_categories": topics,
-            "auto_chapters": auto_chapters,
             "content_safety": content_safety,
             "multichannel": multichannel,
             "redact_pii": redact_pii,
@@ -96,8 +200,26 @@ class AssemblyAIProvider(TranscriptionProvider):
             "disfluencies": disfluencies,
             "punctuate": punctuate,
             "format_text": format_text,
-            "language_detection": language_detection,
         }
+
+        # Detection is the API's default without a language. Sending false
+        # without one is an error, so only ever send true.
+        if language_detection:
+            config_kwargs["language_detection"] = True
+
+        if speech_models:
+            config_kwargs["speech_models"] = list(speech_models)
+        else:
+            config_kwargs["speech_models"] = list(DEFAULT_SPEECH_MODELS)
+
+        if temperature is not None:
+            config_kwargs["temperature"] = temperature
+
+        if medical:
+            config_kwargs["domain"] = MEDICAL_DOMAIN
+
+        if remove_audio_tags:
+            config_kwargs["remove_audio_tags"] = "all"
 
         if redact_pii:
             # The API rejects redact_pii=true without policies
@@ -115,43 +237,68 @@ class AssemblyAIProvider(TranscriptionProvider):
                 max_speakers_expected=max_speakers,
             )
 
-        if summarize:
-            config_kwargs["summarization"] = True
-            summary_model_map = {
-                "informative": aai.SummarizationModel.informative,
-                "conversational": aai.SummarizationModel.conversational,
-                "catchy": aai.SummarizationModel.catchy,
-            }
-            summary_type_map = {
-                "bullets": aai.SummarizationType.bullets,
-                "bullets_verbose": aai.SummarizationType.bullets_verbose,
-                "gist": aai.SummarizationType.gist,
-                "headline": aai.SummarizationType.headline,
-                "paragraph": aai.SummarizationType.paragraph,
-            }
-            config_kwargs["summary_model"] = summary_model_map[summary_model]
-            config_kwargs["summary_type"] = summary_type_map[summary_type]
-
         if prompt:
             config_kwargs["prompt"] = prompt
 
         if keyterms:
             config_kwargs["keyterms_prompt"] = keyterms
 
-        # Speech understanding: speaker identification.
-        # The API shape requires a "request" wrapper and speaker_labels enabled.
+        # Speech understanding: the API shape requires a "request" wrapper.
+        # Speaker identification also needs speaker_labels enabled.
+        understanding: dict = {}
         if speaker_id_type and speaker_names:
             config_kwargs["speaker_labels"] = True
-            config_kwargs["speech_understanding"] = {
-                "request": {
-                    "speaker_identification": {
-                        "speaker_type": speaker_id_type,
-                        "known_values": speaker_names,
-                    }
-                }
+            understanding["speaker_identification"] = {
+                "speaker_type": speaker_id_type,
+                "known_values": speaker_names,
             }
+        if summarize or auto_chapters:
+            understanding["summarization"] = {
+                "summary_type": SUMMARY_TYPES[summary_type] if summarize else "paragraph"
+            }
+        if understanding:
+            config_kwargs["speech_understanding"] = {"request": understanding}
 
         return config_kwargs
+
+    @staticmethod
+    def _summary_metadata(
+        transcript, summarize: bool, auto_chapters: bool, summary_type: str
+    ) -> dict:
+        """Read the per-topic summaries into the "summary" and "chapters" metadata."""
+        understanding = transcript.speech_understanding
+        response = understanding.response if understanding else None
+        result = response.summarization if response else None
+        if not result or result.status != "success":
+            # The transcript itself is fine and paid for, so report instead of failing
+            return {"summary_error": f"AssemblyAI returned no summary (status: "
+                                     f"{result.status if result else 'missing'})"}
+
+        sections = []
+        for section in result.summary or []:
+            text = "\n".join(f"- {b}" for b in section.bullets or []) or section.text or ""
+            sections.append((section, section.headline or "", text))
+
+        meta: dict = {}
+        if summarize:
+            if summary_type in ("gist", "headline"):
+                meta["summary"] = "\n".join(headline or text for _, headline, text in sections)
+            else:
+                meta["summary"] = "\n\n".join(
+                    f"{headline}\n{text}".strip() for _, headline, text in sections
+                )
+        if auto_chapters:
+            meta["chapters"] = [
+                {
+                    "headline": headline,
+                    "summary": text,
+                    "gist": headline,
+                    "start": section.start,
+                    "end": section.end,
+                }
+                for section, headline, text in sections
+            ]
+        return meta
 
     _POLL_INTERVAL_SECONDS = 3.0
 
@@ -159,11 +306,14 @@ class AssemblyAIProvider(TranscriptionProvider):
     def _status_str(status) -> str:
         return getattr(status, "value", None) or str(status)
 
-    def _transcribe_with_progress(self, transcriber, audio_str: str, config, callback):
-        """Submit and poll, emitting progress events via callback."""
+    def _transcribe_with_progress(self, transcriber, audio_str: str, source, config, callback):
+        """Submit and poll, emitting progress events via callback.
+
+        ``source`` is what gets uploaded; events name the user's ``audio_str``.
+        """
         if not audio_str.startswith(("http://", "https://")):
             callback({"event": "uploading", "file": audio_str})
-        transcript = transcriber.submit(audio_str, config=config)
+        transcript = transcriber.submit(source, config=config)
         callback({
             "event": "submitted",
             "id": transcript.id,
@@ -192,29 +342,44 @@ class AssemblyAIProvider(TranscriptionProvider):
         timestamps: bool = True,
         **options,
     ) -> TranscriptionResult:
+        self._check_before_upload(audio_path, options)
+        # Not at the top: both are slow to load
+        import httpx
+        from assemblyai.types import AssemblyAIError
+
         aai.settings.api_key = self.api_key
+        self._install_word_skipping()
 
         progress_callback = options.pop("progress_callback", None)
+        log_callback = options.pop("log_callback", None)
         config_kwargs = self.build_config_kwargs(**options)
         speaker_labels = config_kwargs["speaker_labels"]
         multichannel = config_kwargs["multichannel"]
         sentiment = config_kwargs["sentiment_analysis"]
         entities = config_kwargs["entity_detection"]
         topics = config_kwargs["iab_categories"]
-        auto_chapters = config_kwargs["auto_chapters"]
+        auto_chapters = options.get("auto_chapters", False)
         content_safety = config_kwargs["content_safety"]
-        summarize = config_kwargs.get("summarization", False)
+        summarize = options.get("summarize", False)
 
         config = aai.TranscriptionConfig(**config_kwargs)
         transcriber = aai.Transcriber()
 
         audio_str = str(audio_path)
-        if progress_callback:
-            transcript = self._transcribe_with_progress(
-                transcriber, audio_str, config, progress_callback
-            )
-        else:
-            transcript = transcriber.transcribe(audio_str, config=config)
+        try:
+            with audio_track(audio_str, log_callback) as track:
+                source = track or audio_str
+                if progress_callback:
+                    transcript = self._transcribe_with_progress(
+                        transcriber, audio_str, source, config, progress_callback
+                    )
+                else:
+                    transcript = transcriber.transcribe(source, config=config)
+        except AssemblyAIError as e:
+            # Upload/submit failures (bad key, unsupported file, API 4xx/5xx)
+            raise RuntimeError(f"AssemblyAI error: {e}") from e
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Network error talking to AssemblyAI: {e}") from e
 
         if transcript.status == aai.TranscriptStatus.error:
             raise RuntimeError(f"AssemblyAI error: {transcript.error}")
@@ -261,40 +426,70 @@ class AssemblyAIProvider(TranscriptionProvider):
 
         # Build metadata
         meta: dict = {"id": transcript.id}
+        model_used = getattr(transcript, "speech_model_used", None)
+        if isinstance(model_used, str) and model_used:
+            meta["speech_model_used"] = model_used
+        language_confidence = getattr(transcript, "language_confidence", None)
+        if isinstance(language_confidence, (int, float)):
+            meta["language_confidence"] = language_confidence
         if entities and transcript.entities:
             meta["entities"] = [
                 {"text": e.text, "type": e.entity_type.value, "start": e.start, "end": e.end}
                 for e in transcript.entities
             ]
-        if auto_chapters and transcript.chapters:
-            meta["chapters"] = [
-                {
-                    "headline": c.headline,
-                    "summary": c.summary,
-                    "gist": c.gist,
-                    "start": c.start,
-                    "end": c.end,
-                }
-                for c in transcript.chapters
-            ]
+        if summarize or auto_chapters:
+            meta.update(self._summary_metadata(
+                transcript, summarize, auto_chapters, options.get("summary_type", "bullets")
+            ))
         if topics and transcript.iab_categories:
             if hasattr(transcript.iab_categories, "summary") and transcript.iab_categories.summary:
                 meta["topics"] = {
                     topic: relevance
                     for topic, relevance in transcript.iab_categories.summary.items()
                 }
-        if summarize and transcript.summary:
-            meta["summary"] = transcript.summary
         if content_safety and hasattr(transcript, "content_safety") and transcript.content_safety:
-            meta["content_safety"] = transcript.content_safety
+            # Through JSON, because the SDK's model holds enums, even as dict keys
+            meta["content_safety"] = json.loads(transcript.content_safety.json())
 
         return TranscriptionResult(
             text=transcript.text or "",
             segments=segments,
             language=transcript.language_code,
-            duration_seconds=(transcript.audio_duration or 0) / 1000.0,
+            duration_seconds=float(transcript.audio_duration or 0),  # already in seconds
             metadata=meta,
         )
+
+    @staticmethod
+    def _skip_words(response) -> None:
+        """httpx response hook: empty the per-word lists when the SDK parses the JSON.
+
+        The SDK builds an object for every word, up to three times over, and
+        nothing here uses them. Data of any other shape is passed on untouched.
+        """
+
+        def parse(**kwargs):
+            # Restore the real method first: it is needed now, and leaving this
+            # one in place would be a reference cycle that keeps the body alive.
+            del response.json
+            data = response.json(**kwargs)
+            if isinstance(data, dict):
+                items = [data]
+                for key in ("utterances", "sentences"):
+                    if isinstance(data.get(key), list):
+                        items += data[key]
+                for item in items:
+                    if isinstance(item, dict) and isinstance(item.get("words"), list):
+                        item["words"] = []
+            return data
+
+        response.json = parse
+
+    @classmethod
+    def _install_word_skipping(cls) -> None:
+        # The default client is the one every SDK call here uses
+        hooks = aai.Client.get_default().http_client.event_hooks["response"]
+        if cls._skip_words not in hooks:
+            hooks.append(cls._skip_words)
 
     @classmethod
     def is_available(cls) -> bool:
@@ -303,6 +498,10 @@ class AssemblyAIProvider(TranscriptionProvider):
             return True
         except ImportError:
             return False
+
+    @classmethod
+    def is_installed(cls) -> bool:
+        return find_spec("assemblyai") is not None
 
     @classmethod
     def required_extras(cls) -> str:
