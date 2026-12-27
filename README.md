@@ -156,7 +156,7 @@ The model that actually ran is reported as `metadata.speech_model_used` in JSON 
 ### Output
 - `-f, --format [text|json|ndjson|srt|vtt]` — Output format
 - `-o, --output PATH` — Write to file instead of stdout
-- `--summary` — Output metadata summary, save full transcript to temp file
+- `--summary` — Output metadata summary, save full transcript to a temp file only you can read
 - `--progress-jsonl [PATH]` — Emit JSONL progress events to stderr (bare) or a file
 - `-v, --verbose` — Show progress and timing on stderr
 
