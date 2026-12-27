@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -359,7 +360,8 @@ class AssemblyAIProvider(TranscriptionProvider):
                     for topic, relevance in transcript.iab_categories.summary.items()
                 }
         if content_safety and hasattr(transcript, "content_safety") and transcript.content_safety:
-            meta["content_safety"] = transcript.content_safety
+            # Through JSON, because the SDK's model holds enums, even as dict keys
+            meta["content_safety"] = json.loads(transcript.content_safety.json())
 
         return TranscriptionResult(
             text=transcript.text or "",

@@ -1,7 +1,10 @@
 """Tests for AssemblyAI provider."""
 
-import pytest
+import json
 from unittest.mock import MagicMock, patch
+
+import assemblyai as aai
+import pytest
 
 from transcribe_cli.providers.assemblyai import DEFAULT_REDACT_POLICIES, AssemblyAIProvider
 
@@ -433,3 +436,24 @@ def test_network_exception_becomes_runtime_error(mock_aai):
     mock_aai.Transcriber.return_value.transcribe.side_effect = httpx.ConnectError("dns")
     with pytest.raises(RuntimeError, match="Network error"):
         AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
+
+
+@patch("transcribe_cli.providers.assemblyai.aai.Transcriber")
+def test_content_safety_result_is_json_serializable(mock_transcriber):
+    raw = {
+        "status": "success",
+        "results": [{
+            "text": "A glass of wine.",
+            "labels": [{"label": "alcohol", "confidence": 0.9, "severity": 0.2}],
+            "timestamp": {"start": 0, "end": 900},
+        }],
+        "summary": {"alcohol": 0.9},
+        "severity_score_summary": {"alcohol": {"low": 0.8, "medium": 0.1, "high": 0.1}},
+    }
+    transcript = _mock_transcript()
+    transcript.content_safety = aai.types.ContentSafetyResponse(**raw)
+    mock_transcriber.return_value.transcribe.return_value = transcript
+
+    result = AssemblyAIProvider(api_key="k").transcribe("https://x/a.mp3", content_safety=True)
+
+    assert json.loads(json.dumps(result.to_dict()))["metadata"]["content_safety"] == raw
