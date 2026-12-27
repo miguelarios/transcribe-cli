@@ -475,7 +475,7 @@ class AssemblyAIProvider(TranscriptionProvider):
             callback({"event": "uploading", "file": audio_str})
         with audio_track(audio_str, log_callback) as track:
             transcript = self._call(aai.Transcriber().submit, track or audio_str, config=config)
-        self.job_id = transcript.id
+            self.job_id = transcript.id  # before any cleanup, which could fail
         if callback:
             callback({
                 "event": "submitted",
@@ -514,7 +514,8 @@ class AssemblyAIProvider(TranscriptionProvider):
         transcript = self._wait(job_id, progress_callback)
         response = self._last_response
         if response.audio_url.startswith("http://deleted_by_") or (
-            response.text == "Deleted by user." and not response.words
+            # None, not empty: _skip_words empties the list of a real transcript
+            response.text == "Deleted by user." and response.words is None
         ):
             # The API still reports these as completed, with a placeholder text
             self.job_id = None

@@ -166,11 +166,16 @@ def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
     return 0 if ok else 1
 
 
-def _transcribe_merged(provider, inputs, order, options, multichannel, verbose):
-    """Merge several recordings into one temp file, transcribe it, delete it."""
+def _transcribe_merged(provider, inputs, order, options, multichannel, verbose, merged_from):
+    """Merge several recordings into one temp file, transcribe it, delete it.
+
+    Fills the list ``merged_from`` before the upload, so that it can be reported
+    if the run fails: only this run knows where each file starts.
+    """
     ffmpeg, ffprobe = find_ffmpeg()
     items = plan(inputs, order, ffprobe)
     sources = sources_for(items)
+    merged_from += [s.to_dict() for s in sources]
     if verbose:
         click.echo(f"Merging {len(items)} files ({order} order):", err=True)
         for s in sources:
@@ -179,7 +184,7 @@ def _transcribe_merged(provider, inputs, order, options, multichannel, verbose):
         if verbose:
             click.echo("Transcribing merged audio...", err=True)
         result = provider.timed_transcribe(merged, **options)
-    result.metadata["merged_from"] = [s.to_dict() for s in sources]
+    result.metadata["merged_from"] = merged_from
     return result
 
 
@@ -707,6 +712,7 @@ def cli(
 
     # -- Transcribe --
     provider = None
+    merged_from: list[dict] = []
 
     def _report_failure(message: str, prefix: str = ""):
         """Report an error and, if a job exists, how to get its result."""
@@ -717,11 +723,17 @@ def cli(
             error["resume"] = _resume_command(
                 job_id, output_format, output, summary_mode, resume_channel_names
             )
+            if merged_from:  # --from-id can't know this
+                error["merged_from"] = merged_from
         if output_format in ("json", "ndjson"):
             with contextlib.suppress(OSError):  # stdout may be gone; stderr may not
                 click.echo(json.dumps(error))
         else:
             click.echo(prefix + message, err=True)
+            if "merged_from" in error:
+                click.echo("Merged files, by where they start in the transcript:", err=True)
+                for source in merged_from:
+                    click.echo(f"  {_fmt_offset(source['start'])}  {source['file']}", err=True)
         if "resume" in error:
             source = click.get_current_context().get_parameter_source("api_key")
             key_note = (
@@ -748,7 +760,9 @@ def cli(
                 click.echo(f"Fetching transcript {from_id}...", err=True)
             result = provider.timed_fetch(from_id, **options)
         elif merge:
-            result = _transcribe_merged(provider, audio, order, options, multichannel, verbose)
+            result = _transcribe_merged(
+                provider, audio, order, options, multichannel, verbose, merged_from
+            )
         else:
             if verbose:
                 source = Path(audio).name if not _is_url(audio) else audio

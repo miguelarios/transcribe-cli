@@ -3,11 +3,15 @@
 These run the real CLI, provider and SDK against a fake HTTP transport.
 """
 
+import contextlib
 import json
+import os
 import shlex
 import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import patch
@@ -150,6 +154,68 @@ def test_from_id_reports_a_failed_summary(run, api):
     assert "no summary" in fetched["metadata"]["summary_error"]
 
 
+@pytest.mark.parametrize("understanding", [
+    None,
+    {},
+    {"request": None, "response": None},
+    {"request": {"speaker_identification": {"speaker_type": "role", "known_values": ["Host"]}},
+     "response": {"speaker_identification": {"status": "success", "mapping": {"A": "Host"}}}},
+])
+def test_from_id_has_no_summary_error_if_none_was_asked_for(run, api, understanding):
+    api.job = {"audio_url": "x"}
+    api.final["speech_understanding"] = understanding
+    result = run("--from-id", JOB, "-f", "json", new=False)
+    assert result.exit_code == 0
+    assert set(json.loads(result.stdout)["metadata"]) == {"id"}
+
+
+def test_from_id_shows_a_summary_of_type_paragraph(run, api):
+    api.job = {"audio_url": "x"}
+    api.final["speech_understanding"] = {"response": {"summarization": {
+        "status": "success",
+        "summary": [{"start": 0, "end": 9, "headline": "Greeting", "text": "They greet."}],
+    }}}
+    meta = json.loads(run("--from-id", JOB, "-f", "json", new=False).stdout)["metadata"]
+    assert meta["summary"] == "Greeting\nThey greet."
+    assert [c["headline"] for c in meta["chapters"]] == ["Greeting"]
+    assert "summary_error" not in meta
+
+
+def test_key_check_is_not_retried_and_a_rejected_key_has_no_resume(run, api, sleeps, tmp_path):
+    big = tmp_path / "big.mp3"
+    big.write_bytes(bytes(1_000_000))
+    api.fail["poll"] = [httpx.Response(401, json={"error": f"bad key {KEY}"})]
+    result = run(str(big), "-f", "json", new=False)
+    assert json.loads(result.stdout) == {"error": "API key rejected by AssemblyAI (401)"}
+    assert result.stderr == ""
+    assert api.calls == ["poll"]
+
+    # Anything else is left to the upload, without waiting
+    api.calls.clear()
+    api.fail["poll"] = [httpx.ConnectError("dropped")]
+    assert run(str(big), new=False).exit_code == 0
+    assert api.calls == ["poll", "upload", "submit", "poll", "sentences"]
+    assert sleeps() == []
+
+
+@pytest.mark.parametrize("args", [["--from-id", "x", "a.mp3"], ["--from-id", "x"]])
+def test_sdk_and_httpx_are_not_loaded_to_reject_a_command(args):
+    # Subprocess: this process already imported both
+    code = (
+        "import sys\n"
+        "import transcribe_cli.providers.assemblyai\n"
+        "from transcribe_cli.cli import cli\n"
+        "try: cli(sys.argv[1:])\n"
+        "except SystemExit as e: assert e.code == 2, e.code\n"
+        "sys.exit(bool({'assemblyai', 'httpx'} & set(sys.modules)))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "ASSEMBLYAI_API_KEY"}
+    result = subprocess.run(
+        [sys.executable, "-c", code, *args], capture_output=True, text=True, env=env
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_from_id_waits_for_running_job(run, api):
     api.job = {"audio_url": "x"}
     api.pending_polls = 3
@@ -202,8 +268,26 @@ def test_from_id_of_deleted_transcript_is_an_error(run, api):
     assert result.stderr == f"Error: Transcript {JOB} has been deleted from AssemblyAI\n"
 
 
+@pytest.mark.parametrize("words, deleted", [
+    (None, True),
+    ([{"text": "Deleted", "start": 0, "end": 900, "confidence": 0.9}], False),
+])
+def test_only_a_transcript_without_words_counts_as_deleted(run, api, words, deleted):
+    # The provider empties the word list of a real transcript to save time
+    api.job = {"audio_url": "https://cdn.example/x"}
+    api.final = {"status": "completed", "text": "Deleted by user.", "words": words}
+    result = run("--from-id", JOB, new=False)
+    assert ("has been deleted" in result.stderr) == deleted
+    assert result.exit_code == (1 if deleted else 0)
+
+
 @pytest.mark.parametrize("args, message", [
-    (["x.mp3"], "not both"),
+    ([__file__], "not both"),
+    (["a.m4a", "b.m4a", "--order", "given"], "not both"),
+    (["."], "not both"),
+    (["*.m4a"], "not both"),
+    (["--order", "time"], "--order"),
+    (["--summarize"], "--summarize"),
     (["--speaker-labels"], "--speaker-labels"),
     (["--dry-run"], "--dry-run"),
 ])
@@ -405,16 +489,88 @@ def test_option_rejected_before_submission_is_not_blamed_on_the_api(run, api):
     assert api.count("submit") == 0
 
 
-@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
-def test_merged_recordings_can_be_resumed(run, api, tmp_path):
-    parts = []
-    for name in ("1.m4a", "2.m4a"):
-        parts.append(str(tmp_path / name))
-        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
-                        "-i", "sine=duration=1", parts[-1]], check=True)
+needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+
+
+def _ffmpeg(*args):
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", *map(str, args)], check=True)
+
+
+@pytest.fixture
+def temp_folder(tmp_path, monkeypatch):
+    """A private temp folder, so tests can check that nothing is left in it."""
+    folder = tmp_path / "tmp"
+    folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(folder))
+    return folder
+
+
+@pytest.fixture
+def recordings(tmp_path):
+    folder = tmp_path / "visit"
+    folder.mkdir()
+    for name in ("part 1.m4a", "part 2.m4a"):
+        _ffmpeg("-f", "lavfi", "-i", "sine=duration=1", folder / name)
+    return folder
+
+
+@needs_ffmpeg
+def test_merged_recordings_can_be_resumed(run, api, recordings, temp_folder):
     api.fail["poll"] = [httpx.Response(400, json={"error": "nope"})]
-    result = run(*parts, "-f", "json", new=False)
+    result = run(str(recordings), "-f", "json", new=False)
     assert result.exit_code == 1
-    assert json.loads(result.stdout)["resume"] == f"transcribe --from-id {JOB} -f json"
-    assert run("--from-id", JOB, new=False).exit_code == 0
+    error = json.loads(result.stdout)
+    # Neither the files nor the deleted merged one are needed to resume
+    assert error["resume"] == f"transcribe --from-id {JOB} -f json"
+    assert error["resume"] in result.stderr
+    assert [s["file"] for s in error["merged_from"]] == ["part 1.m4a", "part 2.m4a"]
+    assert error["merged_from"][1]["start"] == pytest.approx(1, abs=0.1)
+    assert list(temp_folder.iterdir()) == []
+
+    assert run(*shlex.split(error["resume"])[1:], new=False).exit_code == 0
     assert api.count("submit") == 1
+
+
+@needs_ffmpeg
+def test_interrupted_merge_lists_the_files_only_if_a_job_exists(run, api, recordings, temp_folder):
+    api.fail["poll"] = [KeyboardInterrupt()]
+    result = run(str(recordings), "--summary", new=False)
+    assert result.exit_code == 130
+    assert result.stdout == ""
+    assert "  00:00:00  part 1.m4a\n  00:00:01  part 2.m4a\n" in result.stderr
+    assert result.stderr.endswith(f"  transcribe --from-id {JOB} --summary\n")
+
+    api.fail["upload"] = [KeyboardInterrupt()]
+    result = run(str(recordings), new=False)
+    assert result.stderr == "\nInterrupted.\n"
+    assert list(temp_folder.iterdir()) == []
+
+
+@needs_ffmpeg
+@pytest.mark.skipif(os.name != "posix", reason="elsewhere, videos are always uploaded whole")
+def test_video_can_be_resumed(run, api, tmp_path, temp_folder, monkeypatch):
+    monkeypatch.setattr("transcribe_cli.video.MIN_VIDEO_BYTES", 1000)
+    video = tmp_path / "visit.mp4"
+    _ffmpeg("-f", "lavfi", "-i", "testsrc=duration=2:size=640x480", "-f", "lavfi",
+            "-i", "sine=duration=2", "-c:v", "mpeg4", "-b:v", "4M", "-c:a", "aac", video)
+    api.fail["poll"] = [httpx.Response(400, json={"error": "nope"})]
+    result = run(str(video), "-v", "-f", "srt", new=False)
+    assert "Uploading only the audio track of visit.mp4" in result.stderr
+    assert result.stderr.endswith(f"  transcribe --from-id {JOB} -f srt\n")
+    assert list(temp_folder.iterdir()) == []
+
+    video.unlink()
+    assert run("--from-id", JOB, "-f", "srt", new=False).exit_code == 0
+    assert api.count("submit") == 1
+
+
+def test_failed_cleanup_of_the_video_track_keeps_the_id(run):
+    @contextlib.contextmanager
+    def track(path, log):
+        yield None
+        raise OSError(5, "Input/output error")
+
+    with patch("transcribe_cli.providers.assemblyai.audio_track", track):
+        result = run()
+    assert result.exit_code == 1
+    assert f"--from-id {JOB}" in result.stderr

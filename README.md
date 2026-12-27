@@ -72,11 +72,17 @@ without uploading, waiting or paying again:
 transcribe --from-id <transcript id> -f srt -o lecture.srt
 ```
 
-If a run fails, is interrupted or is terminated after the upload, the id and the exact command
-to resume are printed on stderr (and as `transcript_id` and `resume` in the
-`-f json` error). `--from-id` waits if the job is still running, and restores
-the original speaker labels, channels and analyses. The id of a successful run
-is `metadata.id` in the JSON output.
+If a run fails, is interrupted or is terminated after the upload, the id and the
+exact command to resume are printed on stderr (and as `transcript_id` and
+`resume` in the `-f json` error). `--from-id` waits if the job is still running,
+and restores the original speaker labels, channels and analyses. The id of a
+successful run is `metadata.id` in the JSON output.
+
+- Merged recordings and videos resume the same way; the files aren't needed
+  again. AssemblyAI doesn't know which files were merged, so `--from-id` can't
+  give `metadata.merged_from`: the failed run reports it with the id instead.
+- `--summarize` and `--auto-chapters` are the same request to AssemblyAI, so
+  `--from-id` shows the result as both `metadata.summary` and `metadata.chapters`.
 
 ## Several recordings at once
 
