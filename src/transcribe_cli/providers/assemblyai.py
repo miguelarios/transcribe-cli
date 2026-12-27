@@ -5,11 +5,8 @@ from __future__ import annotations
 import json
 import os
 import time
+from importlib.util import find_spec
 from pathlib import Path
-
-import assemblyai as aai
-import httpx
-from assemblyai.types import AssemblyAIError
 
 from transcribe_cli.base import Segment, TranscriptionProvider, TranscriptionResult
 from transcribe_cli.providers import register
@@ -51,6 +48,18 @@ SUMMARY_TYPES = {
 }
 
 MEDICAL_DOMAIN = "medical-v1"
+
+
+class _LazySDK:
+    """Import the assemblyai SDK on first use; it is slow to load."""
+
+    def __getattr__(self, name):
+        import assemblyai
+
+        return getattr(assemblyai, name)
+
+
+aai = _LazySDK()
 
 
 @register
@@ -330,6 +339,10 @@ class AssemblyAIProvider(TranscriptionProvider):
         **options,
     ) -> TranscriptionResult:
         self._check_before_upload(audio_path, options)
+        # Not at the top: both are slow to load
+        import httpx
+        from assemblyai.types import AssemblyAIError
+
         aai.settings.api_key = self.api_key
         self._install_word_skipping()
 
@@ -478,6 +491,10 @@ class AssemblyAIProvider(TranscriptionProvider):
             return True
         except ImportError:
             return False
+
+    @classmethod
+    def is_installed(cls) -> bool:
+        return find_spec("assemblyai") is not None
 
     @classmethod
     def required_extras(cls) -> str:
