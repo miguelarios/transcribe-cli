@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 
 import assemblyai as aai
+import httpx
+from assemblyai.types import AssemblyAIError
 
 from transcribe_cli.base import Segment, TranscriptionProvider, TranscriptionResult
 from transcribe_cli.providers import register
@@ -25,6 +27,21 @@ DEFAULT_REDACT_POLICIES = [
     "credit_card_expiration",
     "date_of_birth",
 ]
+
+# Default speech models. AssemblyAI-STT-3.7 is the current recommended
+# pre-recorded model (32 languages); listing universal-2 second makes the API
+# fall back to it for the other ~67 languages instead of failing. Setting this
+# explicitly also pins behavior: requests that omit speech_models follow the
+# account's default, which AssemblyAI changes over time.
+# https://www.assemblyai.com/docs/getting-started/model-versions-and-deprecations
+DEFAULT_SPEECH_MODELS = ["assemblyai-stt-3-7", "universal-2"]
+
+# Summarization and auto chapters are only supported on universal-2. On the
+# newer models the job hangs and ends in a generic 500, so route these
+# requests to universal-2 when the user hasn't picked a model.
+LEGACY_ONLY_MODELS = ["universal-2"]
+
+MEDICAL_DOMAIN = "medical-v1"
 
 
 @register
@@ -76,6 +93,10 @@ class AssemblyAIProvider(TranscriptionProvider):
         punctuate: bool = True,
         format_text: bool = True,
         language_detection: bool = False,
+        speech_models: list[str] | None = None,
+        temperature: float | None = None,
+        medical: bool = False,
+        remove_audio_tags: bool = False,
         **kwargs,
     ) -> dict:
         """Resolve CLI options into AssemblyAI TranscriptionConfig kwargs.
@@ -98,6 +119,22 @@ class AssemblyAIProvider(TranscriptionProvider):
             "format_text": format_text,
             "language_detection": language_detection,
         }
+
+        if speech_models:
+            config_kwargs["speech_models"] = list(speech_models)
+        elif summarize or auto_chapters:
+            config_kwargs["speech_models"] = list(LEGACY_ONLY_MODELS)
+        else:
+            config_kwargs["speech_models"] = list(DEFAULT_SPEECH_MODELS)
+
+        if temperature is not None:
+            config_kwargs["temperature"] = temperature
+
+        if medical:
+            config_kwargs["domain"] = MEDICAL_DOMAIN
+
+        if remove_audio_tags:
+            config_kwargs["remove_audio_tags"] = "all"
 
         if redact_pii:
             # The API rejects redact_pii=true without policies
@@ -209,12 +246,18 @@ class AssemblyAIProvider(TranscriptionProvider):
         transcriber = aai.Transcriber()
 
         audio_str = str(audio_path)
-        if progress_callback:
-            transcript = self._transcribe_with_progress(
-                transcriber, audio_str, config, progress_callback
-            )
-        else:
-            transcript = transcriber.transcribe(audio_str, config=config)
+        try:
+            if progress_callback:
+                transcript = self._transcribe_with_progress(
+                    transcriber, audio_str, config, progress_callback
+                )
+            else:
+                transcript = transcriber.transcribe(audio_str, config=config)
+        except AssemblyAIError as e:
+            # Upload/submit failures (bad key, unsupported file, API 4xx/5xx)
+            raise RuntimeError(f"AssemblyAI error: {e}") from e
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Network error talking to AssemblyAI: {e}") from e
 
         if transcript.status == aai.TranscriptStatus.error:
             raise RuntimeError(f"AssemblyAI error: {transcript.error}")
@@ -261,6 +304,12 @@ class AssemblyAIProvider(TranscriptionProvider):
 
         # Build metadata
         meta: dict = {"id": transcript.id}
+        model_used = getattr(transcript, "speech_model_used", None)
+        if isinstance(model_used, str) and model_used:
+            meta["speech_model_used"] = model_used
+        language_confidence = getattr(transcript, "language_confidence", None)
+        if isinstance(language_confidence, (int, float)):
+            meta["language_confidence"] = language_confidence
         if entities and transcript.entities:
             meta["entities"] = [
                 {"text": e.text, "type": e.entity_type.value, "start": e.start, "end": e.end}

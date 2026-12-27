@@ -158,8 +158,11 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
         click.echo(content)
 
     if verbose:
+        model = result.metadata.get("speech_model_used")
         click.echo(
-            f"[{result.provider}] "
+            f"[{result.provider}"
+            + (f" {model}" if model else "")
+            + "] "
             f"{result.elapsed_seconds:.1f}s elapsed"
             + (f", {result.duration_seconds:.0f}s audio" if result.duration_seconds else "")
             + (f", {result.language}" if result.language else ""),
@@ -243,6 +246,20 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
               help="Disable auto punctuation. [API: punctuate=false]")
 @click.option("--no-format-text", is_flag=True, default=False,
               help="Disable text formatting. [API: format_text=false]")
+# Model
+@click.option("--speech-model", "speech_models", multiple=True,
+              help="Speech model(s) in priority order (repeatable). Default: "
+                   "assemblyai-stt-3-7 with universal-2 fallback for languages "
+                   "it doesn't cover; universal-2 alone with --summarize/--auto-chapters. "
+                   "[API: speech_models]")
+@click.option("--temperature", type=click.FloatRange(0.0, 1.0), default=None,
+              help="Decoding temperature 0.0-1.0 (newer models only). [API: temperature]")
+@click.option("--medical", is_flag=True, default=False,
+              help="Medical Mode: better accuracy on medical terms (EN, ES, DE, FR). "
+                   "[API: domain=medical-v1]")
+@click.option("--remove-audio-tags", is_flag=True, default=False,
+              help="Strip [laughter], [music] and other bracketed tags from the transcript. "
+                   "[API: remove_audio_tags=all]")
 # Meta
 @click.option("--progress-jsonl", "progress_jsonl",
               is_flag=False, flag_value="-", default=None,
@@ -293,6 +310,10 @@ def cli(
     keyterms,
     no_punctuate,
     no_format_text,
+    speech_models,
+    temperature,
+    medical,
+    remove_audio_tags,
     progress_jsonl,
     dry_run,
     doctor,
@@ -348,6 +369,35 @@ def cli(
             "Must specify both --min-speakers and --max-speakers together."
         )
 
+    # prompt and keyterms_prompt can't be combined on pre-recorded audio;
+    # the API rejects the request, so fail before uploading.
+    if prompt and keyterms:
+        raise click.UsageError(
+            "--prompt and --keyterms can't be used together. "
+            "Put the terms in your --prompt instead, or drop --prompt."
+        )
+
+    # Summarization and auto chapters only work on universal-2. On newer
+    # models the job hangs and ends in a generic 500, so refuse up front.
+    if (summarize or auto_chapters) and speech_models and list(speech_models) != ["universal-2"]:
+        raise click.UsageError(
+            "--summarize and --auto-chapters only work with --speech-model universal-2. "
+            "Drop --speech-model to use it automatically."
+        )
+
+    # temperature and remove_audio_tags don't exist on universal-2. Refuse
+    # them when it is the only model that can run, instead of letting the
+    # API drop them silently.
+    if (temperature is not None or remove_audio_tags):
+        resolved = list(speech_models) if speech_models else (
+            ["universal-2"] if (summarize or auto_chapters) else None
+        )
+        if resolved == ["universal-2"]:
+            raise click.UsageError(
+                "--temperature and --remove-audio-tags aren't supported on universal-2"
+                + (" (used for --summarize/--auto-chapters)." if not speech_models else ".")
+            )
+
     # Validate channel-names for multichannel-only mode (no speaker diarization)
     if multichannel and not speaker_labels and not speakers_expected:
         if channel_names and len(channel_names) != 2:
@@ -389,6 +439,10 @@ def cli(
         "punctuate": not no_punctuate,
         "format_text": not no_format_text,
         "language_detection": language_detection,
+        "speech_models": list(speech_models) if speech_models else None,
+        "temperature": temperature,
+        "medical": medical,
+        "remove_audio_tags": remove_audio_tags,
     }
 
     # -- Dry-run mode: resolve and print the config, no API key or network --
@@ -444,7 +498,7 @@ def cli(
             _emit_result(result, output_format, output, verbose)
 
     except (ValueError, RuntimeError) as e:
-        if output_format == "json":
+        if output_format in ("json", "ndjson"):
             click.echo(json.dumps({"error": str(e)}))
         else:
             click.echo(f"Error: {e}", err=True)
