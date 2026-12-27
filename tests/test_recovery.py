@@ -5,7 +5,9 @@ These run the real CLI, provider and SDK against a fake HTTP transport.
 
 import json
 import shlex
+import shutil
 import signal
+import subprocess
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import patch
@@ -72,9 +74,14 @@ class FakeAPI:
             **self.job, "id": JOB, "text": "Hi. Hey.", "audio_duration": 2,
             "language_code": "en_us", "utterances": utterances if labelled else None,
             "audio_channels": 2 if self.job.get("multichannel") else None,
-            "summary": "A greeting." if self.job.get("summarization") else None,
             "entities": [{"text": "Hi", "entity_type": "person_name", "start": 0, "end": 9}]
             if self.job.get("entity_detection") else None,
+            "speech_understanding": {
+                **self.job["speech_understanding"],
+                "response": {"summarization": {"status": "success", "summary": [
+                    {"start": 0, "end": 1900, "headline": "Greeting", "bullets": ["Hi", "Hey"]}
+                ]}},
+            } if "speech_understanding" in self.job else None,
             **self.final,
         }
 
@@ -124,7 +131,7 @@ def _without_timing(output, fmt):
     ["--multichannel"],
     ["--multichannel", "--speaker-labels"],
     ["--multichannel", "--channel-names", "Ann", "--channel-names", "Bo"],
-    ["--entities", "--summarize"],
+    ["--entities", "--summarize", "--auto-chapters"],
 ])
 def test_from_id_matches_original_run(run, api, fmt, flags):
     original = run(*flags, "-f", fmt)
@@ -134,6 +141,13 @@ def test_from_id_matches_original_run(run, api, fmt, flags):
     assert fetched.exit_code == 0
     assert _without_timing(fetched.stdout, fmt) == _without_timing(original.stdout, fmt)
     assert api.count("upload") == api.count("submit") == 1
+
+
+def test_from_id_reports_a_failed_summary(run, api):
+    api.job = {"audio_url": "x"}
+    api.final["speech_understanding"] = {"request": {"summarization": {"summary_type": "bullets"}}}
+    fetched = json.loads(run("--from-id", JOB, "-f", "json", new=False).stdout)
+    assert "no summary" in fetched["metadata"]["summary_error"]
 
 
 def test_from_id_waits_for_running_job(run, api):
@@ -164,7 +178,7 @@ def test_from_id_unknown_id_is_a_clean_error(run, api):
 
 
 @pytest.mark.parametrize("flags", [[], ["--speaker-labels"], ["--multichannel"],
-                                   ["--entities", "--summarize"]])
+                                   ["--entities", "--summarize", "--auto-chapters"]])
 def test_from_id_shows_every_result_when_options_are_not_echoed(run, api, flags):
     original = run(*flags, "-f", "json")
     render = api.poll
@@ -389,3 +403,18 @@ def test_option_rejected_before_submission_is_not_blamed_on_the_api(run, api):
     assert "Unreadable answer" not in result.stderr
     assert "may have been accepted" not in result.stderr
     assert api.count("submit") == 0
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+def test_merged_recordings_can_be_resumed(run, api, tmp_path):
+    parts = []
+    for name in ("1.m4a", "2.m4a"):
+        parts.append(str(tmp_path / name))
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                        "-i", "sine=duration=1", parts[-1]], check=True)
+    api.fail["poll"] = [httpx.Response(400, json={"error": "nope"})]
+    result = run(*parts, "-f", "json", new=False)
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["resume"] == f"transcribe --from-id {JOB} -f json"
+    assert run("--from-id", JOB, new=False).exit_code == 0
+    assert api.count("submit") == 1

@@ -1,7 +1,11 @@
 """Tests for AssemblyAI provider."""
 
-import pytest
+import json
 from unittest.mock import MagicMock, patch
+
+import assemblyai as aai
+import httpx
+import pytest
 
 from transcribe_cli.providers.assemblyai import DEFAULT_REDACT_POLICIES, AssemblyAIProvider
 
@@ -14,7 +18,7 @@ def _mock_transcript(utterances=None):
     transcript.utterances = utterances
     transcript.get_sentences.return_value = []
     transcript.language_code = "en_us"
-    transcript.audio_duration = 1000
+    transcript.audio_duration = 1
     transcript.id = "test-id"
     return transcript
 
@@ -189,7 +193,7 @@ def test_transcribe_basic(mock_aai):
     mock_transcript.text = "Hello world"
     mock_transcript.id = "test-id"
     mock_transcript.language_code = "en_us"
-    mock_transcript.audio_duration = 5000
+    mock_transcript.audio_duration = 5
     mock_transcript.confidence = 0.95
     mock_transcript.utterances = None
     mock_transcript.entities = None
@@ -217,6 +221,7 @@ def test_transcribe_basic(mock_aai):
     assert len(result.segments) == 1
     assert result.segments[0].start == 0.0
     assert result.segments[0].end == 5.0
+    assert result.duration_seconds == 5.0  # the API reports seconds
 
 
 @patch("transcribe_cli.providers.assemblyai.aai")
@@ -235,7 +240,7 @@ def test_transcribe_with_speaker_labels(mock_aai):
     mock_transcript.text = "Hello"
     mock_transcript.id = "test-id"
     mock_transcript.language_code = "en_us"
-    mock_transcript.audio_duration = 2000
+    mock_transcript.audio_duration = 2
     mock_transcript.confidence = 0.9
     mock_transcript.utterances = [mock_utt]
     mock_transcript.entities = None
@@ -265,3 +270,279 @@ def test_transcribe_error_raises(mock_aai):
     provider = AssemblyAIProvider(api_key="test-key")
     with pytest.raises(RuntimeError, match="Something went wrong"):
         provider.transcribe("test.mp3")
+
+
+# -- Speech model selection --
+
+
+def test_default_speech_models_pinned():
+    from transcribe_cli.providers.assemblyai import DEFAULT_SPEECH_MODELS
+
+    cfg = AssemblyAIProvider.build_config_kwargs()
+    assert cfg["speech_models"] == DEFAULT_SPEECH_MODELS
+    assert cfg["speech_models"][0] == "assemblyai-stt-3-7"
+    assert cfg["speech_models"][-1] == "universal-2"
+
+
+def test_explicit_speech_models_pass_through():
+    cfg = AssemblyAIProvider.build_config_kwargs(speech_models=["universal-2"])
+    assert cfg["speech_models"] == ["universal-2"]
+
+
+def _sent_request(**options):
+    """What the real SDK would post, given CLI options."""
+    import assemblyai as aai
+
+    config = aai.TranscriptionConfig(**AssemblyAIProvider.build_config_kwargs(**options))
+    return aai.types.TranscriptRequest(
+        audio_url="https://example.com/a", **config.raw.dict(exclude_none=True)
+    ).dict(exclude_none=True)
+
+
+@pytest.mark.parametrize("options, summary_type", [
+    ({"summarize": True}, "bullets"),
+    ({"summarize": True, "summary_type": "bullets_verbose"}, "paragraph"),
+    ({"summarize": True, "summary_type": "gist", "auto_chapters": True}, "bullets"),
+    ({"auto_chapters": True}, "paragraph"),
+])
+def test_summaries_avoid_the_retired_parameters(options, summary_type):
+    sent = _sent_request(**options)
+    assert sent["speech_understanding"]["request"] == {
+        "summarization": {"summary_type": summary_type}
+    }
+    assert not {"summarization", "summary_model", "summary_type", "auto_chapters"} & set(sent)
+
+
+def test_summary_and_speaker_names_are_sent_together():
+    sent = _sent_request(summarize=True, speaker_id_type="name", speaker_names=["Ann"])
+    assert set(sent["speech_understanding"]["request"]) == {
+        "summarization", "speaker_identification"
+    }
+
+
+@pytest.mark.parametrize("options, expected", [
+    ({}, None), ({"language": "es"}, None), ({"language_detection": True}, True),
+])
+def test_language_detection_is_never_sent_as_false(options, expected):
+    assert _sent_request(**options).get("language_detection") is expected
+
+
+SECTIONS = [
+    {"start": 240, "end": 37100, "headline": "Smoke", "text": "Smoke spreads."},
+    {"start": 39100, "end": 60670, "headline": "Weather", "bullets": ["Dry", "Windy"]},
+]
+
+
+def _understanding(status="success", summary=SECTIONS):
+    import assemblyai as aai
+
+    return aai.types.SpeechUnderstandingResponse.parse_obj(
+        {"response": {"summarization": {"status": status, "summary": summary}}}
+    )
+
+
+@pytest.mark.parametrize("summary_type, expected", [
+    ("bullets", "Smoke\nSmoke spreads.\n\nWeather\n- Dry\n- Windy"),
+    ("headline", "Smoke\nWeather"),
+])
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_summary_and_chapters_are_read_from_the_response(mock_aai, summary_type, expected):
+    transcript = _mock_transcript()
+    transcript.speech_understanding = _understanding()
+    _set_job(mock_aai, transcript)
+    meta = AssemblyAIProvider(api_key="k").transcribe(
+        "a.mp3", summarize=True, auto_chapters=True, summary_type=summary_type
+    ).metadata
+    assert meta["summary"] == expected
+    assert meta["chapters"][1] == {
+        "headline": "Weather", "summary": "- Dry\n- Windy", "gist": "Weather",
+        "start": 39100, "end": 60670,
+    }
+
+
+@pytest.mark.parametrize("understanding", [None, _understanding("error", None)])
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_failed_summary_keeps_the_transcript(mock_aai, understanding):
+    transcript = _mock_transcript()
+    transcript.speech_understanding = understanding
+    _set_job(mock_aai, transcript)
+    result = AssemblyAIProvider(api_key="k").transcribe("a.mp3", summarize=True)
+    assert result.text
+    assert "summary" not in result.metadata
+    assert "no summary" in result.metadata["summary_error"]
+
+
+def test_new_model_options():
+    cfg = AssemblyAIProvider.build_config_kwargs(
+        temperature=0.2, medical=True, remove_audio_tags=True
+    )
+    assert cfg["temperature"] == 0.2
+    assert cfg["domain"] == "medical-v1"
+    assert cfg["remove_audio_tags"] == "all"
+
+
+def test_new_model_options_omitted_by_default():
+    cfg = AssemblyAIProvider.build_config_kwargs()
+    for key in ("temperature", "domain", "remove_audio_tags"):
+        assert key not in cfg
+
+
+def test_config_accepted_by_real_sdk():
+    """The resolved kwargs must construct a real SDK TranscriptionConfig."""
+    import assemblyai as aai
+
+    cfg = AssemblyAIProvider.build_config_kwargs(
+        speaker_id_type="name", speaker_names=["Ann"], redact_pii=True,
+        min_speakers=2, max_speakers=3, temperature=0.1, medical=True,
+        remove_audio_tags=True, keyterms=["kubectl"],
+    )
+    raw = aai.TranscriptionConfig(**cfg).raw.dict(exclude_none=True)
+    assert raw["speech_models"] == ["assemblyai-stt-3-7", "universal-2"]
+    assert raw["domain"] == "medical-v1"
+
+
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_metadata_reports_model_used(mock_aai):
+    transcript = _mock_transcript()
+    transcript.speech_model_used = "assemblyai-stt-3-7"
+    transcript.language_confidence = 0.97
+    _set_job(mock_aai, transcript)
+    result = AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
+    assert result.metadata["speech_model_used"] == "assemblyai-stt-3-7"
+    assert result.metadata["language_confidence"] == 0.97
+
+
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_sdk_exception_becomes_runtime_error(mock_aai):
+    from assemblyai.types import TranscriptError
+
+    mock_aai.Transcriber.return_value.submit.side_effect = TranscriptError("upload failed")
+    with pytest.raises(RuntimeError, match="AssemblyAI error: upload failed"):
+        AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
+
+
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_network_exception_becomes_runtime_error(mock_aai):
+    import httpx
+
+    mock_aai.Transcriber.return_value.submit.side_effect = httpx.ConnectError("dns")
+    with pytest.raises(RuntimeError, match="Network error"):
+        AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
+
+
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_content_safety_result_is_json_serializable(mock_aai):
+    raw = {
+        "status": "success",
+        "results": [{
+            "text": "A glass of wine.",
+            "labels": [{"label": "alcohol", "confidence": 0.9, "severity": 0.2}],
+            "timestamp": {"start": 0, "end": 900},
+        }],
+        "summary": {"alcohol": 0.9},
+        "severity_score_summary": {"alcohol": {"low": 0.8, "medium": 0.1, "high": 0.1}},
+    }
+    transcript = _mock_transcript()
+    transcript.content_safety = aai.types.ContentSafetyResponse(**raw)
+    _set_job(mock_aai, transcript)
+
+    result = AssemblyAIProvider(api_key="k").transcribe("https://x/a.mp3", content_safety=True)
+
+    assert json.loads(json.dumps(result.to_dict()))["metadata"]["content_safety"] == raw
+
+
+# -- Skipping per-word data, with the real SDK on a fake network --
+
+WORD = {"text": "hi", "start": 0, "end": 900, "confidence": 0.9, "speaker": "A"}
+TURN = {"text": "hi there", "start": 0, "end": 1500, "confidence": 0.8, "speaker": "A"}
+
+
+@pytest.fixture
+def sdk(monkeypatch):
+    """Serve canned replies to the real SDK: sdk(transcript={...}, sentences={...})."""
+    monkeypatch.setattr(aai.Client, "_default", None)
+    monkeypatch.setattr(aai.settings, "api_key", None)
+    replies = {}
+
+    def handle(self, request):
+        path = request.url.path
+        if path.endswith("/sentences"):
+            return replies["sentences"]
+        return replies["transcript"]
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+
+    def serve(transcript, sentences=None, status=200):
+        base = {"id": "t1", "audio_url": "https://x/a.mp3", "status": "completed"}
+        body = json.dumps({**base, **transcript}).encode()
+        replies["transcript"] = httpx.Response(status, content=body)
+        replies["sentences"] = httpx.Response(
+            200,
+            json={"confidence": 0.9, "audio_duration": 2, "sentences": sentences or []},
+        )
+        return AssemblyAIProvider(api_key="test-key")
+
+    return serve
+
+
+def _count_words(monkeypatch):
+    """Record every word the SDK is asked to build an object for."""
+    seen = []
+    for model in (aai.types.TranscriptResponse, aai.types.SentencesResponse):
+        real = model.parse_obj
+
+        def spy(data, real=real):
+            for item in [data, *(data.get("utterances") or []), *(data.get("sentences") or [])]:
+                seen.extend(item.get("words") or [])
+            return real(data)
+
+        monkeypatch.setattr(model, "parse_obj", spy)
+    return seen
+
+
+@pytest.mark.parametrize("speaker_labels", [False, True])
+def test_words_never_reach_the_sdk_models(sdk, monkeypatch, speaker_labels):
+    turn = {**TURN, "words": [WORD, WORD]}
+    provider = sdk({"text": "hi there", "words": [WORD, WORD], "utterances": [turn]}, [turn])
+    seen = _count_words(monkeypatch)
+
+    result = provider.transcribe("https://x/a.mp3", speaker_labels=speaker_labels)
+
+    assert seen == []
+    assert result.text == "hi there"
+    [segment] = result.segments
+    assert (segment.text, segment.start, segment.end) == ("hi there", 0.0, 1.5)
+    assert (segment.confidence, segment.speaker) == (0.8, "A" if speaker_labels else None)
+
+
+def test_word_skipping_is_installed_once(sdk):
+    provider = sdk({"text": "hi"})
+    provider.transcribe("https://x/a.mp3")
+    provider.transcribe("https://x/a.mp3")
+    hooks = aai.Client.get_default().http_client.event_hooks["response"]
+    assert hooks.count(AssemblyAIProvider._skip_words) == 1
+
+
+def test_api_errors_still_reported(sdk):
+    provider = sdk({"error": "Invalid API key"}, status=401)
+    with pytest.raises(Exception, match="Invalid API key"):
+        provider.transcribe("https://x/a.mp3")
+
+
+@pytest.mark.parametrize("body", [
+    b"[1, 2]",
+    b'"words"',
+    b'{"words": null, "utterances": null, "sentences": {"words": [1]}}',
+    b'{"words": "abc", "utterances": [1, null, {"text": "a"}, {"words": {"a": 1}}]}',
+])
+def test_unexpected_json_is_left_alone(body):
+    response = httpx.Response(200, content=body)
+    AssemblyAIProvider._skip_words(response)
+    assert response.json() == json.loads(body)
+
+
+def test_invalid_json_still_raises():
+    response = httpx.Response(200, content=b"<html>")
+    AssemblyAIProvider._skip_words(response)
+    with pytest.raises(json.JSONDecodeError):
+        response.json()

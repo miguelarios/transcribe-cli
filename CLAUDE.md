@@ -13,6 +13,8 @@ src/transcribe_cli/
 ├── __init__.py              # Package version
 ├── base.py                  # Segment, TranscriptionResult, TranscriptionProvider ABC
 ├── cli.py                   # Click CLI entry point
+├── merge.py                 # ffmpeg merge of several recordings (temp file, auto-deleted)
+├── video.py                 # Copy a video's audio track so only that is uploaded
 └── providers/
     ├── __init__.py          # Provider registry (register, get_provider, list_providers)
     └── assemblyai.py        # AssemblyAI provider implementation
@@ -21,7 +23,9 @@ tests/
 ├── test_registry.py         # Provider registry tests
 ├── test_assemblyai_provider.py  # AssemblyAI provider tests (mocked)
 ├── test_recovery.py         # --from-id, retries, failure reporting (fake HTTP transport)
-└── test_cli.py              # CLI integration tests
+├── test_cli.py              # CLI integration tests
+├── test_merge.py            # Merge tests (real ffmpeg, mocked provider)
+└── test_video.py            # Audio track copying (ffmpeg mocked; real-ffmpeg tests skip without it)
 ```
 
 ### Key patterns

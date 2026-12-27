@@ -8,26 +8,91 @@ import os
 import shlex
 import signal
 import sys
+import threading
+import time
 from pathlib import Path
 
 import click
 
 from transcribe_cli import __version__
+from transcribe_cli.merge import (
+    FFMPEG_MISSING,
+    MergeError,
+    expand_inputs,
+    find_ffmpeg,
+    has_glob,
+    merged_audio,
+    plan,
+    sources_for,
+)
 
 
 def _is_url(value: str) -> bool:
     return value.startswith("http://") or value.startswith("https://")
 
 
+# Total seconds --doctor waits for its network checks, however many addresses a
+# host resolves to. httpx's own timeout applies to each address and each step, so
+# it does not bound the total. This leaves room for a full 10 s step (one dead
+# address, or a slow answer) plus DNS, TCP and TLS on a link with 600 ms round trips.
+_DOCTOR_NETWORK_LIMIT = 15.0
+
+
+def _doctor_check_key(api_key: str) -> tuple[str, str]:
+    import httpx
+
+    try:
+        resp = httpx.get(
+            "https://api.assemblyai.com/v2/transcript",
+            params={"limit": 1},
+            headers={"authorization": api_key},
+            timeout=10,
+        )
+    except httpx.LocalProtocolError:
+        # The original message quotes the header value, which is the API key.
+        return "warn", ("could not reach AssemblyAI: the API key contains characters "
+                        "not allowed in an HTTP header (such as a trailing newline)")
+    except Exception as e:  # network unreachable, DNS, timeout, ...
+        return "warn", f"could not reach AssemblyAI: {e}"
+    if resp.status_code == 200:
+        return "pass", "API key accepted by AssemblyAI"
+    if resp.status_code == 401:
+        return "fail", "API key rejected by AssemblyAI (401)"
+    return "warn", f"unexpected response from AssemblyAI: {resp.status_code}"
+
+
+def _doctor_check_update() -> tuple[str, str]:
+    import httpx
+
+    try:
+        resp = httpx.get("https://pypi.org/pypi/transcriber-cli/json", timeout=10)
+        latest = resp.json()["info"]["version"]
+    except Exception as e:
+        return "warn", f"could not check PyPI for updates: {e}"
+    if str(latest) == __version__:
+        return "pass", f"up to date ({__version__})"
+    return "warn", f"update available: {__version__} -> {latest}"
+
+
+def _start_check(func, *args) -> tuple[threading.Thread, list[tuple[str, str]]]:
+    """Run func in the background; its result is appended to the returned list."""
+    result: list[tuple[str, str]] = []
+    # Daemon, so a check that is still hanging cannot hold up process exit.
+    thread = threading.Thread(target=lambda: result.append(func(*args)), daemon=True)
+    thread.start()
+    return thread, result
+
+
 def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
     """Diagnose setup/environment issues. Returns process exit code."""
-    from transcribe_cli import __version__
     from transcribe_cli.providers import list_providers as _list
 
     checks: list[dict] = []
 
     def check(name: str, status: str, message: str):
         checks.append({"name": name, "status": status, "message": message})
+        if fmt != "json":
+            click.echo(f"[{status:>4}] {name}: {message}")
 
     # API key present
     if api_key:
@@ -45,6 +110,13 @@ def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
     except ImportError:
         check("sdk", "fail", "assemblyai SDK not installed")
 
+    # ffmpeg (only needed to merge several recordings)
+    try:
+        find_ffmpeg()
+        check("ffmpeg", "pass", "ffmpeg found (needed only to merge several files)")
+    except MergeError:
+        check("ffmpeg", "warn", FFMPEG_MISSING)
+
     # Providers registered and available
     available = [p["name"] for p in _list() if p["available"]]
     if available:
@@ -57,37 +129,23 @@ def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
         check("key_valid", "skip", "skipped (--offline)")
         check("update", "skip", "skipped (--offline)")
     else:
-        import httpx
+        # Import before the clock starts, and once rather than in both threads.
+        import httpx  # noqa: F401
 
-        if api_key:
-            try:
-                resp = httpx.get(
-                    "https://api.assemblyai.com/v2/transcript",
-                    params={"limit": 1},
-                    headers={"authorization": api_key},
-                    timeout=10,
-                )
-                if resp.status_code == 200:
-                    check("key_valid", "pass", "API key accepted by AssemblyAI")
-                elif resp.status_code == 401:
-                    check("key_valid", "fail", "API key rejected by AssemblyAI (401)")
-                else:
-                    check("key_valid", "warn",
-                          f"unexpected response from AssemblyAI: {resp.status_code}")
-            except Exception as e:  # network unreachable, DNS, timeout, ...
-                check("key_valid", "warn", f"could not reach AssemblyAI: {e}")
+        deadline = time.monotonic() + _DOCTOR_NETWORK_LIMIT
+        key_check = _start_check(_doctor_check_key, api_key) if api_key else None
+        update_check = _start_check(_doctor_check_update)
+
+        def report(name: str, started, on_timeout: str):
+            thread, result = started
+            thread.join(max(0.0, deadline - time.monotonic()))
+            check(name, *(result[0] if result else ("warn", on_timeout)))
+
+        if key_check:
+            report("key_valid", key_check, "could not reach AssemblyAI: timed out")
         else:
             check("key_valid", "skip", "skipped (no API key)")
-
-        try:
-            resp = httpx.get("https://pypi.org/pypi/transcriber-cli/json", timeout=10)
-            latest = resp.json()["info"]["version"]
-            if str(latest) == __version__:
-                check("update", "pass", f"up to date ({__version__})")
-            else:
-                check("update", "warn", f"update available: {__version__} -> {latest}")
-        except Exception as e:
-            check("update", "warn", f"could not check PyPI for updates: {e}")
+        report("update", update_check, "could not check PyPI for updates: timed out")
 
     summary = {
         "passed": sum(1 for c in checks if c["status"] == "pass"),
@@ -101,13 +159,34 @@ def _run_doctor(api_key: str | None, fmt: str, offline: bool) -> int:
         click.echo(json.dumps(
             {"ok": ok, "summary": summary, "checks": checks}, indent=2))
     else:
-        for c in checks:
-            click.echo(f"[{c['status']:>4}] {c['name']}: {c['message']}")
         click.echo(
             f"\n{summary['passed']} passed, {summary['warned']} warned, "
             f"{summary['failed']} failed, {summary['skipped']} skipped"
         )
     return 0 if ok else 1
+
+
+def _transcribe_merged(provider, inputs, order, options, multichannel, verbose):
+    """Merge several recordings into one temp file, transcribe it, delete it."""
+    ffmpeg, ffprobe = find_ffmpeg()
+    items = plan(inputs, order, ffprobe)
+    sources = sources_for(items)
+    if verbose:
+        click.echo(f"Merging {len(items)} files ({order} order):", err=True)
+        for s in sources:
+            click.echo(f"  {_fmt_offset(s.start)}  {s.file}", err=True)
+    with merged_audio(items, ffmpeg=ffmpeg, channels=2 if multichannel else 1) as merged:
+        if verbose:
+            click.echo("Transcribing merged audio...", err=True)
+        result = provider.timed_transcribe(merged, **options)
+    result.metadata["merged_from"] = [s.to_dict() for s in sources]
+    return result
+
+
+def _fmt_offset(seconds: float) -> str:
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 AGENT_EPILOG = """\b
@@ -128,6 +207,8 @@ Note for AI/LLM agents:
   Exit codes: 0 success, 1 error, 130 interrupted (143 SIGTERM, 129 SIGHUP).
   Set ASSEMBLYAI_API_KEY env var instead of passing --api-key.
   Use --list-providers -f json to discover available providers.
+  Several files, a folder or a glob are merged (ffmpeg) and transcribed as one;
+  -f json metadata.merged_from gives each file's start/end in the transcript.
 """
 
 
@@ -237,8 +318,11 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
         click.echo(content)
 
     if verbose:
+        model = result.metadata.get("speech_model_used")
         click.echo(
-            f"[{result.provider}] "
+            f"[{result.provider}"
+            + (f" {model}" if model else "")
+            + "] "
             f"{result.elapsed_seconds:.1f}s elapsed"
             + (f", {result.duration_seconds:.0f}s audio" if result.duration_seconds else "")
             + (f", {result.language}" if result.language else ""),
@@ -248,7 +332,7 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]},
                epilog=AGENT_EPILOG)
-@click.argument("audio", required=False)
+@click.argument("audio", nargs=-1)
 @click.option("--from-id", default=None, metavar="ID",
               help="Fetch an existing transcript by id instead of submitting AUDIO: "
                    "no upload, no new job. Waits if it is still processing.")
@@ -265,11 +349,11 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 # Speaker/Diarization
 @click.option("--speaker-labels", is_flag=True, default=False, show_default=True,
               help="Enable speaker diarization. [API: speaker_labels]")
-@click.option("--speakers-expected", type=int, default=None,
+@click.option("--speakers-expected", type=click.IntRange(min=1), default=None,
               help="Exact number of speakers. [API: speakers_expected]")
-@click.option("--min-speakers", type=int, default=None,
+@click.option("--min-speakers", type=click.IntRange(min=1), default=None,
               help="Min speakers (use with --max-speakers). [API: speaker_options.min_speakers_expected]")
-@click.option("--max-speakers", type=int, default=None,
+@click.option("--max-speakers", type=click.IntRange(min=1), default=None,
               help="Max speakers (use with --min-speakers). [API: speaker_options.max_speakers_expected]")
 @click.option("--speaker-id-type", type=click.Choice(["role", "name"]), default=None,
               help="Speaker identification mode. [API: speech_understanding.speaker_identification.speaker_type]")
@@ -283,22 +367,23 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
 @click.option("--topics", is_flag=True, default=False, show_default=True,
               help="IAB topic detection. [API: iab_categories]")
 @click.option("--auto-chapters", is_flag=True, default=False, show_default=True,
-              help="Generate chapters with headlines. [API: auto_chapters]")
+              help="Generate chapters with headlines. [API: speech_understanding.summarization]")
 @click.option("--summarize", is_flag=True, default=False, show_default=True,
-              help="Generate transcript summary. [API: summarization]")
+              help="Generate a summary of each topic. [API: speech_understanding.summarization]")
 @click.option("--summary-model",
               type=click.Choice(["informative", "conversational", "catchy"]),
-              default="informative", show_default=True,
-              help="Summary model (use with --summarize). [API: summary_model]")
+              default="informative",
+              help="No effect: AssemblyAI retired it. Kept so existing commands still run.")
 @click.option("--summary-type",
               type=click.Choice(["bullets", "bullets_verbose", "gist", "headline", "paragraph"]),
               default="bullets", show_default=True,
-              help="Summary format (use with --summarize). [API: summary_type]")
+              help="Summary format (use with --summarize). bullets_verbose is now the "
+                   "same as paragraph; gist and headline give one headline per topic.")
 @click.option("--content-safety", is_flag=True, default=False, show_default=True,
               help="Enable content moderation. [API: content_safety]")
 # Language
 @click.option("--language", default=None,
-              help="Language code (e.g., 'en_us'). Default: en_us. [API: language_code]")
+              help="Language code (e.g., 'en_us'). Default: detected automatically. [API: language_code]")
 @click.option("--language-detection", is_flag=True, default=False, show_default=True,
               help="Auto-detect language. [API: language_detection]")
 # Advanced
@@ -325,6 +410,26 @@ def _emit_result(result, fmt: str, output: str | None, verbose: bool):
               help="Disable auto punctuation. [API: punctuate=false]")
 @click.option("--no-format-text", is_flag=True, default=False,
               help="Disable text formatting. [API: format_text=false]")
+# Model
+@click.option("--speech-model", "speech_models", multiple=True,
+              help="Speech model(s) in priority order (repeatable). Default: "
+                   "assemblyai-stt-3-7 with universal-2 fallback for languages "
+                   "it doesn't cover. "
+                   "[API: speech_models]")
+@click.option("--temperature", type=click.FloatRange(0.0, 1.0), default=None,
+              help="Decoding temperature 0.0-1.0 (newer models only). [API: temperature]")
+@click.option("--medical", is_flag=True, default=False,
+              help="Medical Mode: better accuracy on medical terms (EN, ES, DE, FR). "
+                   "[API: domain=medical-v1]")
+@click.option("--remove-audio-tags", is_flag=True, default=False,
+              help="Strip [laughter], [music] and other bracketed tags from the transcript. "
+                   "[API: remove_audio_tags=all]")
+# Several files
+@click.option("--order", type=click.Choice(["name", "time", "given"]), default="name",
+              show_default=True,
+              help="Order for several files or a folder: name (natural sort, so 2 comes "
+                   "before 10), time (recording time from the file's metadata, else "
+                   "modified time), or given (the order you typed them).")
 # Meta
 @click.option("--progress-jsonl", "progress_jsonl",
               is_flag=False, flag_value="-", default=None,
@@ -376,6 +481,11 @@ def cli(
     keyterms,
     no_punctuate,
     no_format_text,
+    speech_models,
+    temperature,
+    medical,
+    remove_audio_tags,
+    order,
     progress_jsonl,
     dry_run,
     doctor,
@@ -387,6 +497,8 @@ def cli(
 
     \b
     AUDIO can be a local file path or a URL to an audio/video file.
+    Give several files, a folder or a glob to merge them with ffmpeg
+    and transcribe them as one recording.
 
     \b
     Examples:
@@ -395,6 +507,8 @@ def cli(
         transcribe call.m4a -f json | jq '.text'
         transcribe lecture.mp3 -f srt -o lecture.srt
         transcribe https://example.com/audio.mp3
+        transcribe part1.m4a part2.m4a part3.m4a --speaker-labels --medical
+        transcribe ~/Recordings/checkup/ --order time
         transcribe --from-id <transcript id> -f srt
     """
     # -- Doctor mode --
@@ -405,7 +519,7 @@ def cli(
     if list_providers:
         from transcribe_cli.providers import list_providers as _list
 
-        providers = _list()
+        providers = _list(quick=True)
         if output_format == "json":
             click.echo(json.dumps(providers, indent=2))
         else:
@@ -417,7 +531,7 @@ def cli(
     # -- Validate input --
     if from_id is not None:
         _check_from_id_usage(click.get_current_context())
-    elif audio is None:
+    elif not audio:
         # Bare invocation: show full help (with agent note) instead of an error
         ctx = click.get_current_context()
         click.echo(ctx.get_help())
@@ -435,6 +549,29 @@ def cli(
         )
 
     resume_channel_names = channel_names
+    # prompt and keyterms_prompt can't be combined on pre-recorded audio;
+    # the API rejects the request, so fail before uploading.
+    if prompt and keyterms:
+        raise click.UsageError(
+            "--prompt and --keyterms can't be used together. "
+            "Put the terms in your --prompt instead, or drop --prompt."
+        )
+
+    # temperature and remove_audio_tags don't exist on universal-2. Refuse
+    # them when it is the only model that can run, instead of letting the
+    # API drop them silently.
+    if (temperature is not None or remove_audio_tags):
+        if list(speech_models) == ["universal-2"]:
+            raise click.UsageError(
+                "--temperature and --remove-audio-tags aren't supported on universal-2."
+            )
+
+    # The API documents both as needing punctuation, and would only say so
+    # after the whole upload
+    if no_punctuate:
+        for flag, used in (("--speaker-labels", speaker_labels), ("--sentiment", sentiment)):
+            if used:
+                raise click.UsageError(f"{flag} needs punctuation. Drop --no-punctuate.")
 
     # Validate channel-names for multichannel-only mode (no speaker diarization)
     if multichannel and not speaker_labels and not speakers_expected:
@@ -448,9 +585,26 @@ def cli(
 
             channel_names = DEFAULT_CHANNEL_NAMES
 
-    # Validate file exists (skip for URLs)
-    if from_id is None and not _is_url(audio) and not Path(audio).exists():
-        raise click.UsageError(f"File not found: {audio}")
+    # Several files, a folder or a glob are merged into one recording.
+    merge = from_id is None and (len(audio) > 1 or (not _is_url(audio[0]) and (
+        Path(audio[0]).expanduser().is_dir()
+        or (has_glob(audio[0]) and not Path(audio[0]).exists())
+    )))
+    if merge and any(_is_url(a) for a in audio):
+        raise click.UsageError(
+            "URLs can't be merged with other inputs. Download them first, "
+            "or transcribe the URL on its own."
+        )
+    if merge:
+        try:
+            audio = [str(p) for p in expand_inputs(audio)]
+        except MergeError as e:
+            raise click.UsageError(str(e))
+    elif from_id is None:
+        audio = audio[0]
+        # Validate file exists (skip for URLs)
+        if not _is_url(audio) and not Path(audio).exists():
+            raise click.UsageError(f"File not found: {audio}")
 
     options = {
         "language": language,
@@ -479,6 +633,10 @@ def cli(
         "punctuate": not no_punctuate,
         "format_text": not no_format_text,
         "language_detection": language_detection,
+        "speech_models": list(speech_models) if speech_models else None,
+        "temperature": temperature,
+        "medical": medical,
+        "remove_audio_tags": remove_audio_tags,
     }
 
     # -- Dry-run mode: resolve and print the config, no API key or network --
@@ -486,10 +644,35 @@ def cli(
         from transcribe_cli.providers.assemblyai import AssemblyAIProvider
 
         config = AssemblyAIProvider.build_config_kwargs(**options)
-        click.echo(json.dumps(
-            {"provider": "assemblyai", "audio": audio, "config": config},
-            indent=2, ensure_ascii=False, default=_jsonable,
-        ))
+        if redact_policies:  # the only free-form values the SDK checks
+            try:
+                AssemblyAIProvider.check_config(config)
+            except ValueError as e:
+                if output_format in ("json", "ndjson"):
+                    click.echo(json.dumps({"error": str(e)}))
+                else:
+                    click.echo(f"Error: {e}", err=True)
+                sys.exit(1)
+        payload = {"provider": "assemblyai", "audio": audio, "config": config}
+        if merge:
+            # Probe when ffmpeg is installed (real durations and recording
+            # times); otherwise still show the order and warn.
+            try:
+                _, ffprobe = find_ffmpeg()
+                ffmpeg_ok = True
+            except MergeError:
+                ffprobe, ffmpeg_ok = None, False
+            try:
+                items = plan(audio, order, ffprobe)
+            except MergeError as e:
+                raise click.UsageError(str(e))
+            payload["audio"] = [str(i.path) for i in items]
+            payload["merge"] = {
+                "order": order,
+                "ffmpeg_found": ffmpeg_ok,
+                "sources": [s.to_dict() for s in sources_for(items)] if ffmpeg_ok else None,
+            }
+        click.echo(json.dumps(payload, indent=2, ensure_ascii=False, default=_jsonable))
         return
 
     # Progress events as JSONL to stderr ("-") or a file
@@ -503,6 +686,12 @@ def cli(
                     f.write(line + "\n")
 
         options["progress_callback"] = _emit_progress
+
+    if merge:
+        try:
+            find_ffmpeg()
+        except MergeError as e:
+            raise click.UsageError(str(e))
 
     # Validate API key
     if not api_key:
@@ -528,7 +717,7 @@ def cli(
             error["resume"] = _resume_command(
                 job_id, output_format, output, summary_mode, resume_channel_names
             )
-        if output_format == "json":
+        if output_format in ("json", "ndjson"):
             with contextlib.suppress(OSError):  # stdout may be gone; stderr may not
                 click.echo(json.dumps(error))
         else:
@@ -558,10 +747,13 @@ def cli(
             if verbose:
                 click.echo(f"Fetching transcript {from_id}...", err=True)
             result = provider.timed_fetch(from_id, **options)
+        elif merge:
+            result = _transcribe_merged(provider, audio, order, options, multichannel, verbose)
         else:
             if verbose:
                 source = Path(audio).name if not _is_url(audio) else audio
                 click.echo(f"Transcribing {source}...", err=True)
+                options["log_callback"] = lambda message: click.echo(message, err=True)
             result = provider.timed_transcribe(audio, **options)
 
         if summary_mode:
@@ -573,7 +765,7 @@ def cli(
 
     except BrokenPipeError:
         raise  # e.g. piped to head; click exits quietly
-    except (ValueError, RuntimeError, OSError) as e:
+    except (ValueError, RuntimeError, OSError) as e:  # MergeError is a RuntimeError
         _report_failure(str(e), prefix="Error: ")
         sys.exit(1)
     except (KeyboardInterrupt, SystemExit) as e:
