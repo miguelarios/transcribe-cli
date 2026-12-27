@@ -10,6 +10,7 @@ from pathlib import Path
 
 from transcribe_cli.base import Segment, TranscriptionProvider, TranscriptionResult
 from transcribe_cli.providers import register
+from transcribe_cli.video import audio_track
 
 # Default PII policies when --redact-pii is enabled without explicit policies.
 # The API requires redact_pii_policies whenever redact_pii is true; this set
@@ -305,11 +306,14 @@ class AssemblyAIProvider(TranscriptionProvider):
     def _status_str(status) -> str:
         return getattr(status, "value", None) or str(status)
 
-    def _transcribe_with_progress(self, transcriber, audio_str: str, config, callback):
-        """Submit and poll, emitting progress events via callback."""
+    def _transcribe_with_progress(self, transcriber, audio_str: str, source, config, callback):
+        """Submit and poll, emitting progress events via callback.
+
+        ``source`` is what gets uploaded; events name the user's ``audio_str``.
+        """
         if not audio_str.startswith(("http://", "https://")):
             callback({"event": "uploading", "file": audio_str})
-        transcript = transcriber.submit(audio_str, config=config)
+        transcript = transcriber.submit(source, config=config)
         callback({
             "event": "submitted",
             "id": transcript.id,
@@ -347,6 +351,7 @@ class AssemblyAIProvider(TranscriptionProvider):
         self._install_word_skipping()
 
         progress_callback = options.pop("progress_callback", None)
+        log_callback = options.pop("log_callback", None)
         config_kwargs = self.build_config_kwargs(**options)
         speaker_labels = config_kwargs["speaker_labels"]
         multichannel = config_kwargs["multichannel"]
@@ -362,12 +367,14 @@ class AssemblyAIProvider(TranscriptionProvider):
 
         audio_str = str(audio_path)
         try:
-            if progress_callback:
-                transcript = self._transcribe_with_progress(
-                    transcriber, audio_str, config, progress_callback
-                )
-            else:
-                transcript = transcriber.transcribe(audio_str, config=config)
+            with audio_track(audio_str, log_callback) as track:
+                source = track or audio_str
+                if progress_callback:
+                    transcript = self._transcribe_with_progress(
+                        transcriber, audio_str, source, config, progress_callback
+                    )
+                else:
+                    transcript = transcriber.transcribe(source, config=config)
         except AssemblyAIError as e:
             # Upload/submit failures (bad key, unsupported file, API 4xx/5xx)
             raise RuntimeError(f"AssemblyAI error: {e}") from e

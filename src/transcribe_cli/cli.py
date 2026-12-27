@@ -626,6 +626,7 @@ def cli(
             if verbose:
                 source = Path(audio).name if not _is_url(audio) else audio
                 click.echo(f"Transcribing {source}...", err=True)
+                options["log_callback"] = lambda message: click.echo(message, err=True)
             result = provider.timed_transcribe(audio, **options)
 
         if summary_mode:
