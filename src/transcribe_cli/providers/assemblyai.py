@@ -83,8 +83,8 @@ class AssemblyAIProvider(TranscriptionProvider):
 
         The SDK itself only finds out after uploading the whole file.
         """
-        config = aai.TranscriptionConfig(**config_kwargs)
         try:
+            config = aai.TranscriptionConfig(**config_kwargs)
             aai.types.TranscriptRequest(
                 audio_url="https://example.com/audio", **config.raw.dict(exclude_none=True)
             )

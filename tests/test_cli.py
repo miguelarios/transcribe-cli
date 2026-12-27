@@ -193,7 +193,9 @@ def _doctor_response(url):
 
 def _run_online_doctor(runner, get, *args, key="test"):
     with patch.dict("os.environ", {"ASSEMBLYAI_API_KEY": key}):
-        with patch("httpx.get", side_effect=get):
+        with patch("httpx.get", side_effect=get), patch(
+            "transcribe_cli.merge.find_ffmpeg", return_value=("ffmpeg", "ffprobe")
+        ), patch("transcribe_cli.cli.find_ffmpeg", return_value=("ffmpeg", "ffprobe"), create=True):
             return runner.invoke(cli, ["--doctor", *args])
 
 
@@ -205,11 +207,11 @@ def test_doctor_runs_network_checks_at_the_same_time(runner):
         return _doctor_response(url)
 
     result = _run_online_doctor(runner, get)
-    assert result.output.splitlines()[3:] == [
+    assert result.output.splitlines()[4:] == [
         "[pass] key_valid: API key accepted by AssemblyAI",
         f"[pass] update: up to date ({__version__})",
         "",
-        "5 passed, 0 warned, 0 failed, 0 skipped",
+        "6 passed, 0 warned, 0 failed, 0 skipped",
     ]
 
 
@@ -233,8 +235,8 @@ def test_doctor_prints_each_check_as_soon_as_it_is_known(runner):
     with patch("transcribe_cli.cli.click.echo", side_effect=echo):
         _run_online_doctor(runner, get)
     assert [line.split()[1] for line in printed_before_network] == [
-        "api_key:", "sdk:", "providers:"]
-    assert lines[4] == f"[pass] update: up to date ({__version__})"
+        "api_key:", "sdk:", "ffmpeg:", "providers:"]
+    assert lines[5] == f"[pass] update: up to date ({__version__})"
 
 
 @pytest.mark.parametrize("hanging", ["key_valid", "update"])
@@ -254,11 +256,11 @@ def test_doctor_keeps_the_finished_check_when_the_other_hangs(runner, hanging):
     data = json.loads(result.output)
     assert list(data) == ["ok", "summary", "checks"]
     assert [c["name"] for c in data["checks"]] == [
-        "api_key", "sdk", "providers", "key_valid", "update"]
+        "api_key", "sdk", "ffmpeg", "providers", "key_valid", "update"]
     checks = {c["name"]: c for c in data["checks"]}
     assert checks[hanging]["status"] == "warn"
     assert checks[hanging]["message"].endswith(": timed out")
-    assert data["summary"] == {"passed": 4, "warned": 1, "failed": 0, "skipped": 0}
+    assert data["summary"] == {"passed": 5, "warned": 1, "failed": 0, "skipped": 0}
     assert result.exit_code == 0
 
 
@@ -273,7 +275,8 @@ def test_doctor_process_exits_while_checks_hang():
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0
     assert proc.stderr == ""
-    assert "3 passed, 2 warned, 0 failed, 0 skipped" in proc.stdout
+    assert proc.stdout.count(": timed out") == 2
+    assert " 0 failed, 0 skipped" in proc.stdout
 
 
 @pytest.mark.parametrize("args", [[], ["-f", "json"]])
