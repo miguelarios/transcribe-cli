@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from importlib.util import find_spec
 from pathlib import Path
 
-from transcribe_cli.base import Segment, TranscriptionProvider, TranscriptionResult
+from transcribe_cli.base import (
+    DEFAULT_CHANNEL_NAMES,
+    Segment,
+    TranscriptionProvider,
+    TranscriptionResult,
+)
 from transcribe_cli.providers import register
 from transcribe_cli.video import audio_track
 
@@ -61,6 +69,47 @@ class _LazySDK:
 
 
 aai = _LazySDK()
+
+# Options that add something to the rendered result
+RENDER_OPTIONS = (
+    "speaker_labels", "multichannel", "sentiment_analysis", "entity_detection",
+    "iab_categories", "content_safety",
+)
+
+PENDING_STATUSES = ("queued", "processing")
+
+# Seconds to wait before each retry of a failed GET. The count restarts after
+# every success, so a long job survives any number of separate short drops.
+RETRY_DELAYS = (1, 2, 4, 8, 16)
+# Give up, rather than retry too early, if the server asks for longer than this.
+MAX_RETRY_AFTER = 60
+
+
+def _is_transient(error: Exception) -> bool:
+    import httpx
+    from assemblyai.types import AssemblyAIError
+
+    if isinstance(error, AssemblyAIError):
+        status = error.status_code or 0
+        return status == 429 or status >= 500
+    # Protocol errors on our side, such as a malformed API key, never heal
+    return isinstance(error, httpx.TransportError) and not isinstance(
+        error, (httpx.LocalProtocolError, httpx.UnsupportedProtocol)
+    )
+
+
+def _retry_after(response) -> float:
+    """Seconds requested by a Retry-After header (number or HTTP date), else 0."""
+    value = response.headers.get("retry-after", "") if response is not None else ""
+    if value.isdecimal():
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
 @register
@@ -300,38 +349,108 @@ class AssemblyAIProvider(TranscriptionProvider):
             ]
         return meta
 
-    _POLL_INTERVAL_SECONDS = 3.0
-
     @staticmethod
     def _status_str(status) -> str:
         return getattr(status, "value", None) or str(status)
 
-    def _transcribe_with_progress(self, transcriber, audio_str: str, source, config, callback):
-        """Submit and poll, emitting progress events via callback.
+    def _clean_message(self, error: Exception) -> str:
+        """Describe an SDK or network error, never including the API key.
 
-        ``source`` is what gets uploaded; events name the user's ``audio_str``.
+        httpx quotes the offending header when the key contains e.g. a newline.
         """
-        if not audio_str.startswith(("http://", "https://")):
-            callback({"event": "uploading", "file": audio_str})
-        transcript = transcriber.submit(source, config=config)
-        callback({
-            "event": "submitted",
-            "id": transcript.id,
-            "status": self._status_str(transcript.status),
-        })
+        import httpx
+        from assemblyai.types import AssemblyAIError
 
-        terminal = (aai.TranscriptStatus.completed, aai.TranscriptStatus.error)
-        last_status = transcript.status
-        while transcript.status not in terminal:
-            time.sleep(self._POLL_INTERVAL_SECONDS)
-            transcript = aai.Transcript.get_by_id(transcript.id)
-            if transcript.status != last_status and transcript.status not in terminal:
-                callback({"event": "status", "status": self._status_str(transcript.status)})
-                last_status = transcript.status
-
-        if transcript.status == aai.TranscriptStatus.error:
-            callback({"event": "error", "error": str(transcript.error)})
+        # Failures where the request never reached the API
+        not_sent = (
+            httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError,
+            httpx.LocalProtocolError, httpx.UnsupportedProtocol,
+        )
+        message = str(error) or type(error).__name__
+        for secret in (self.api_key, repr(self.api_key)[1:-1], self.api_key.strip()):
+            if secret:
+                message = message.replace(secret, "[API key]")
+        if isinstance(error, AssemblyAIError):
+            # For a non-JSON body the SDK appends the whole page and a request repr
+            message, _, page = message.partition("\nReason: ")
+            message = f"AssemblyAI error: {message}" + (
+                f"HTTP {error.status_code}" if page else ""
+            )
+            maybe_accepted = (error.status_code or 0) >= 500
+        elif isinstance(error, httpx.HTTPError):
+            message = f"Network error talking to AssemblyAI: {message}"
+            maybe_accepted = not isinstance(error, not_sent)
         else:
+            maybe_accepted = True
+
+        # httpx errors carry their request; otherwise there may be a response
+        request = getattr(error, "_request", None)
+        if request is None and not isinstance(error, httpx.HTTPError):
+            response = aai.Client.get_default().last_response
+            request = response.request if response is not None else None
+            # Else the SDK rejected an option before sending the job
+            if not isinstance(error, AssemblyAIError) and request is not None and (
+                "/transcript" in request.url.path
+            ):
+                message = f"Unreadable answer from AssemblyAI: {message}"
+        if (
+            maybe_accepted
+            and request is not None
+            and request.method == "POST"
+            and request.url.path.endswith("/transcript")
+        ):
+            message = message.rstrip(".") + (
+                ". The job may have been accepted anyway: check your AssemblyAI dashboard "
+                "before submitting again, and use --from-id if it is there."
+            )
+        return message
+
+    def _call(self, func, *args, retry: bool = False, **kwargs):
+        """Call the SDK, turning its errors into RuntimeError.
+
+        Pass retry=True only for GETs. Retrying the submit POST after a lost
+        answer could create, and bill, a second job.
+        """
+        # Not at the top of the file: both are slow to load
+        import httpx
+        from assemblyai.types import AssemblyAIError
+
+        delays = iter(RETRY_DELAYS if retry else ())
+        while True:
+            try:
+                return func(*args, **kwargs)
+            except (AssemblyAIError, httpx.HTTPError, ValueError) as e:
+                delay = next(delays, None)
+                if delay is not None and _is_transient(e):
+                    if isinstance(e, AssemblyAIError):
+                        delay = max(delay, _retry_after(aai.Client.get_default().last_response))
+                    if delay <= MAX_RETRY_AFTER:
+                        time.sleep(delay)
+                        continue
+                raise RuntimeError(self._clean_message(e)) from e
+
+    def _wait(self, job_id: str, callback, last_status=None):
+        """Poll until the job finishes, emitting progress events if asked to."""
+        client = aai.Client.get_default()
+        while True:
+            response = self._call(aai.api.get_transcript, client.http_client, job_id, retry=True)
+            self.job_id = job_id
+            if response.status not in PENDING_STATUSES:
+                break
+            if callback and response.status != last_status:
+                callback({"event": "status", "status": self._status_str(response.status)})
+            last_status = response.status
+            time.sleep(aai.settings.polling_interval)
+
+        self._last_response = response
+        transcript = aai.Transcript.from_response(client=client, response=response)
+        if transcript.status == aai.TranscriptStatus.error:
+            if callback:
+                callback({"event": "error", "error": str(transcript.error)})
+            # The job itself failed, so fetching it again cannot help.
+            self.job_id = None
+            raise RuntimeError(f"AssemblyAI error: {transcript.error}")
+        if callback:
             callback({"event": "completed", "id": transcript.id})
         return transcript
 
@@ -343,49 +462,93 @@ class AssemblyAIProvider(TranscriptionProvider):
         **options,
     ) -> TranscriptionResult:
         self._check_before_upload(audio_path, options)
-        # Not at the top: both are slow to load
-        import httpx
-        from assemblyai.types import AssemblyAIError
-
         aai.settings.api_key = self.api_key
         self._install_word_skipping()
 
-        progress_callback = options.pop("progress_callback", None)
+        callback = options.pop("progress_callback", None)
         log_callback = options.pop("log_callback", None)
         config_kwargs = self.build_config_kwargs(**options)
-        speaker_labels = config_kwargs["speaker_labels"]
-        multichannel = config_kwargs["multichannel"]
-        sentiment = config_kwargs["sentiment_analysis"]
-        entities = config_kwargs["entity_detection"]
-        topics = config_kwargs["iab_categories"]
-        auto_chapters = options.get("auto_chapters", False)
-        content_safety = config_kwargs["content_safety"]
-        summarize = options.get("summarize", False)
-
         config = aai.TranscriptionConfig(**config_kwargs)
-        transcriber = aai.Transcriber()
-
         audio_str = str(audio_path)
-        try:
-            with audio_track(audio_str, log_callback) as track:
-                source = track or audio_str
-                if progress_callback:
-                    transcript = self._transcribe_with_progress(
-                        transcriber, audio_str, source, config, progress_callback
-                    )
-                else:
-                    transcript = transcriber.transcribe(source, config=config)
-        except AssemblyAIError as e:
-            # Upload/submit failures (bad key, unsupported file, API 4xx/5xx)
-            raise RuntimeError(f"AssemblyAI error: {e}") from e
-        except httpx.HTTPError as e:
-            raise RuntimeError(f"Network error talking to AssemblyAI: {e}") from e
 
-        if transcript.status == aai.TranscriptStatus.error:
-            raise RuntimeError(f"AssemblyAI error: {transcript.error}")
+        if callback and not audio_str.startswith(("http://", "https://")):
+            callback({"event": "uploading", "file": audio_str})
+        with audio_track(audio_str, log_callback) as track:
+            transcript = self._call(aai.Transcriber().submit, track or audio_str, config=config)
+            self.job_id = transcript.id  # before any cleanup, which could fail
+        if callback:
+            callback({
+                "event": "submitted",
+                "id": transcript.id,
+                "status": self._status_str(transcript.status),
+            })
+        transcript = self._wait(transcript.id, callback, transcript.status)
+
+        result = self._build_result(
+            transcript, config_kwargs, options.get("channel_names"), timestamps
+        )
+        summarize, auto_chapters = options.get("summarize"), options.get("auto_chapters")
+        if summarize or auto_chapters:
+            result.metadata.update(self._summary_metadata(
+                transcript, summarize, auto_chapters, options.get("summary_type", "bullets")
+            ))
+        return result
+
+    def fetch(
+        self,
+        job_id: str,
+        *,
+        channel_names: list[str] | None = None,
+        progress_callback=None,
+        **kwargs,
+    ) -> TranscriptionResult:
+        """Render an existing transcript as the run that created it would have."""
+        # The id becomes part of the request path
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", job_id):
+            raise ValueError(
+                f"Invalid transcript id {job_id!r}: expected only letters, digits, '-' and '_'"
+            )
+        aai.settings.api_key = self.api_key
+        self._install_word_skipping()
+
+        transcript = self._wait(job_id, progress_callback)
+        response = self._last_response
+        if response.audio_url.startswith("http://deleted_by_") or (
+            # None, not empty: _skip_words empties the list of a real transcript
+            response.text == "Deleted by user." and response.words is None
+        ):
+            # The API still reports these as completed, with a placeholder text
+            self.job_id = None
+            raise RuntimeError(f"Transcript {job_id} has been deleted from AssemblyAI")
+
+        # The API returns a result only if the original run asked for it, so show
+        # whatever is there. Diarized utterances may have a channel number too, so
+        # that alone doesn't imply multichannel, but audio_channels does.
+        config = dict.fromkeys(RENDER_OPTIONS, True)
+        config["multichannel"] = bool(response.multichannel or response.audio_channels)
+        if not response.speaker_labels and not response.speakers_expected:
+            channel_names = channel_names or DEFAULT_CHANNEL_NAMES
+        result = self._build_result(transcript, config, channel_names)
+        understanding = transcript.speech_understanding
+        if understanding and any(
+            part and part.summarization for part in (understanding.request, understanding.response)
+        ):
+            # --summarize and --auto-chapters send the same request, so show both
+            result.metadata.update(self._summary_metadata(transcript, True, True, "bullets"))
+        return result
+
+    def _build_result(
+        self, transcript, config: dict, channel_names=None, timestamps: bool = True
+    ) -> TranscriptionResult:
+        """Convert a completed transcript, given the options it was submitted with."""
+        speaker_labels = config.get("speaker_labels")
+        multichannel = config.get("multichannel")
+        sentiment = config.get("sentiment_analysis")
+        entities = config.get("entity_detection")
+        topics = config.get("iab_categories")
+        content_safety = config.get("content_safety")
 
         # Build segments from utterances (if speaker_labels or multichannel) or sentences
-        channel_names = options.get("channel_names")
         segments = []
         if timestamps and (speaker_labels or multichannel) and transcript.utterances:
             for utt in transcript.utterances:
@@ -414,7 +577,7 @@ class AssemblyAIProvider(TranscriptionProvider):
                     seg.sentiment = utt.sentiment.value
                 segments.append(seg)
         elif timestamps:
-            for sent in transcript.get_sentences():
+            for sent in self._call(transcript.get_sentences, retry=True):
                 segments.append(
                     Segment(
                         text=sent.text,
@@ -437,10 +600,6 @@ class AssemblyAIProvider(TranscriptionProvider):
                 {"text": e.text, "type": e.entity_type.value, "start": e.start, "end": e.end}
                 for e in transcript.entities
             ]
-        if summarize or auto_chapters:
-            meta.update(self._summary_metadata(
-                transcript, summarize, auto_chapters, options.get("summary_type", "bullets")
-            ))
         if topics and transcript.iab_categories:
             if hasattr(transcript.iab_categories, "summary") and transcript.iab_categories.summary:
                 meta["topics"] = {

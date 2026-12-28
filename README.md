@@ -63,6 +63,27 @@ transcribe meeting.mp3 --summary
 transcribe https://example.com/audio.mp3
 ```
 
+## Recover a Result or Get Another Format
+
+AssemblyAI keeps finished transcripts, so a result can be fetched again by id
+without uploading, waiting or paying again:
+
+```bash
+transcribe --from-id <transcript id> -f srt -o lecture.srt
+```
+
+If a run fails, is interrupted or is terminated after the upload, the id and the
+exact command to resume are printed on stderr (and as `transcript_id` and
+`resume` in the `-f json` error). `--from-id` waits if the job is still running,
+and restores the original speaker labels, channels and analyses. The id of a
+successful run is `metadata.id` in the JSON output.
+
+- Merged recordings and videos resume the same way; the files aren't needed
+  again. AssemblyAI doesn't know which files were merged, so `--from-id` can't
+  give `metadata.merged_from`: the failed run reports it with the id instead.
+- `--summarize` and `--auto-chapters` are the same request to AssemblyAI, so
+  `--from-id` shows the result as both `metadata.summary` and `metadata.chapters`.
+
 ## Several recordings at once
 
 Give several files, a folder, or a glob and `transcribe` joins them with
@@ -162,6 +183,7 @@ The model that actually ran is reported as `metadata.speech_model_used` in JSON 
 - `--disfluencies` — Include filler words (um, uh)
 
 ### Output
+- `--from-id ID` — Fetch an existing transcript instead of submitting audio
 - `-f, --format [text|json|ndjson|srt|vtt]` — Output format
 - `-o, --output PATH` — Write to file instead of stdout
 - `--summary` — Output metadata summary, save full transcript to a temp file only you can read

@@ -23,11 +23,16 @@ def _mock_transcript(utterances=None):
     return transcript
 
 
+def _set_job(mock_aai, transcript):
+    """Make the mocked SDK accept a job and then return transcript from the first poll."""
+    mock_aai.Transcriber.return_value.submit.return_value = transcript
+    mock_aai.Transcript.from_response.return_value = transcript
+    mock_aai.api.get_transcript.return_value = transcript
+
+
 def _transcribe_and_capture_config(mock_aai, **kwargs):
     """Run transcribe() against a mocked SDK; return the TranscriptionConfig kwargs."""
-    mock_aai.Transcriber.return_value.transcribe.return_value = _mock_transcript(
-        utterances=kwargs.pop("_utterances", None)
-    )
+    _set_job(mock_aai, _mock_transcript(utterances=kwargs.pop("_utterances", None)))
     provider = AssemblyAIProvider(api_key="test-key")
     result = provider.transcribe("audio.mp3", **kwargs)
     return mock_aai.TranscriptionConfig.call_args.kwargs, result
@@ -114,7 +119,8 @@ def test_progress_callback_switches_to_submit_and_poll(mock_aai, mock_time):
     done.status = mock_aai.TranscriptStatus.completed
 
     mock_aai.Transcriber.return_value.submit.return_value = submitted
-    mock_aai.Transcript.get_by_id.side_effect = [processing, done]
+    mock_aai.api.get_transcript.side_effect = [processing, done]
+    mock_aai.Transcript.from_response.side_effect = lambda client, response: response
 
     events = []
     provider = AssemblyAIProvider(api_key="test-key")
@@ -134,7 +140,7 @@ def test_progress_callback_url_skips_uploading_event(mock_aai, mock_time):
     done = _mock_transcript()
     done.status = mock_aai.TranscriptStatus.completed
     done.id = "t2"
-    mock_aai.Transcriber.return_value.submit.return_value = done
+    _set_job(mock_aai, done)
 
     events = []
     provider = AssemblyAIProvider(api_key="test-key")
@@ -142,15 +148,6 @@ def test_progress_callback_url_skips_uploading_event(mock_aai, mock_time):
 
     names = [e["event"] for e in events]
     assert names == ["submitted", "completed"]
-
-
-@patch("transcribe_cli.providers.assemblyai.aai")
-def test_no_progress_callback_uses_blocking_transcribe(mock_aai):
-    mock_aai.Transcriber.return_value.transcribe.return_value = _mock_transcript()
-    provider = AssemblyAIProvider(api_key="test-key")
-    provider.transcribe("audio.mp3")
-    mock_aai.Transcriber.return_value.transcribe.assert_called_once()
-    mock_aai.Transcriber.return_value.submit.assert_not_called()
 
 
 def _mock_utterance(channel, text="hi", start=0, end=1000):
@@ -213,9 +210,7 @@ def test_transcribe_basic(mock_aai):
     mock_sentence.confidence = 0.95
     mock_transcript.get_sentences.return_value = [mock_sentence]
 
-    mock_transcriber = MagicMock()
-    mock_transcriber.transcribe.return_value = mock_transcript
-    mock_aai.Transcriber.return_value = mock_transcriber
+    _set_job(mock_aai, mock_transcript)
     mock_aai.TranscriptStatus.error = "error"
 
     provider = AssemblyAIProvider(api_key="test-key")
@@ -254,9 +249,7 @@ def test_transcribe_with_speaker_labels(mock_aai):
     mock_transcript.summary = None
     mock_transcript.sentiment_analysis = None
 
-    mock_transcriber = MagicMock()
-    mock_transcriber.transcribe.return_value = mock_transcript
-    mock_aai.Transcriber.return_value = mock_transcriber
+    _set_job(mock_aai, mock_transcript)
     mock_aai.TranscriptStatus.error = "error"
 
     provider = AssemblyAIProvider(api_key="test-key")
@@ -272,9 +265,7 @@ def test_transcribe_error_raises(mock_aai):
     mock_transcript.status = mock_aai.TranscriptStatus.error
     mock_transcript.error = "Something went wrong"
 
-    mock_transcriber = MagicMock()
-    mock_transcriber.transcribe.return_value = mock_transcript
-    mock_aai.Transcriber.return_value = mock_transcriber
+    _set_job(mock_aai, mock_transcript)
 
     provider = AssemblyAIProvider(api_key="test-key")
     with pytest.raises(RuntimeError, match="Something went wrong"):
@@ -358,7 +349,7 @@ def _understanding(status="success", summary=SECTIONS):
 def test_summary_and_chapters_are_read_from_the_response(mock_aai, summary_type, expected):
     transcript = _mock_transcript()
     transcript.speech_understanding = _understanding()
-    mock_aai.Transcriber.return_value.transcribe.return_value = transcript
+    _set_job(mock_aai, transcript)
     meta = AssemblyAIProvider(api_key="k").transcribe(
         "a.mp3", summarize=True, auto_chapters=True, summary_type=summary_type
     ).metadata
@@ -374,7 +365,7 @@ def test_summary_and_chapters_are_read_from_the_response(mock_aai, summary_type,
 def test_failed_summary_keeps_the_transcript(mock_aai, understanding):
     transcript = _mock_transcript()
     transcript.speech_understanding = understanding
-    mock_aai.Transcriber.return_value.transcribe.return_value = transcript
+    _set_job(mock_aai, transcript)
     result = AssemblyAIProvider(api_key="k").transcribe("a.mp3", summarize=True)
     assert result.text
     assert "summary" not in result.metadata
@@ -415,7 +406,7 @@ def test_metadata_reports_model_used(mock_aai):
     transcript = _mock_transcript()
     transcript.speech_model_used = "assemblyai-stt-3-7"
     transcript.language_confidence = 0.97
-    mock_aai.Transcriber.return_value.transcribe.return_value = transcript
+    _set_job(mock_aai, transcript)
     result = AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
     assert result.metadata["speech_model_used"] == "assemblyai-stt-3-7"
     assert result.metadata["language_confidence"] == 0.97
@@ -425,7 +416,7 @@ def test_metadata_reports_model_used(mock_aai):
 def test_sdk_exception_becomes_runtime_error(mock_aai):
     from assemblyai.types import TranscriptError
 
-    mock_aai.Transcriber.return_value.transcribe.side_effect = TranscriptError("upload failed")
+    mock_aai.Transcriber.return_value.submit.side_effect = TranscriptError("upload failed")
     with pytest.raises(RuntimeError, match="AssemblyAI error: upload failed"):
         AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
 
@@ -434,13 +425,13 @@ def test_sdk_exception_becomes_runtime_error(mock_aai):
 def test_network_exception_becomes_runtime_error(mock_aai):
     import httpx
 
-    mock_aai.Transcriber.return_value.transcribe.side_effect = httpx.ConnectError("dns")
+    mock_aai.Transcriber.return_value.submit.side_effect = httpx.ConnectError("dns")
     with pytest.raises(RuntimeError, match="Network error"):
         AssemblyAIProvider(api_key="k").transcribe("audio.mp3")
 
 
-@patch("transcribe_cli.providers.assemblyai.aai.Transcriber")
-def test_content_safety_result_is_json_serializable(mock_transcriber):
+@patch("transcribe_cli.providers.assemblyai.aai")
+def test_content_safety_result_is_json_serializable(mock_aai):
     raw = {
         "status": "success",
         "results": [{
@@ -453,7 +444,7 @@ def test_content_safety_result_is_json_serializable(mock_transcriber):
     }
     transcript = _mock_transcript()
     transcript.content_safety = aai.types.ContentSafetyResponse(**raw)
-    mock_transcriber.return_value.transcribe.return_value = transcript
+    _set_job(mock_aai, transcript)
 
     result = AssemblyAIProvider(api_key="k").transcribe("https://x/a.mp3", content_safety=True)
 

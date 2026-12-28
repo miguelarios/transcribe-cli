@@ -196,8 +196,7 @@ with video.audio_track({video!r}):
 @patch("transcribe_cli.providers.assemblyai.aai")
 def test_provider_uploads_track_and_names_original(mock_aai, video, fake, tmp, error, progress):
     fake()
-    transcriber = mock_aai.Transcriber.return_value
-    method = transcriber.submit if progress else transcriber.transcribe
+    method = mock_aai.Transcriber.return_value.submit
     method.side_effect = error
     events = []
     options = {"progress_callback": events.append} if progress else {}
@@ -215,9 +214,11 @@ def test_provider_sends_original_path_on_fallback(mock_aai, video, fake):
     fake(returncode=1)
     transcript = MagicMock(status="completed", text="", audio_duration=0)
     transcript.get_sentences.return_value = []
-    mock_aai.Transcriber.return_value.transcribe.return_value = transcript
+    mock_aai.Transcriber.return_value.submit.return_value = transcript
+    mock_aai.Transcript.from_response.return_value = transcript
+    mock_aai.api.get_transcript.return_value = transcript
     AssemblyAIProvider(api_key="k").transcribe(video)
-    assert mock_aai.Transcriber.return_value.transcribe.call_args.args[0] == video
+    assert mock_aai.Transcriber.return_value.submit.call_args.args[0] == video
 
 
 # -- Real ffmpeg --
